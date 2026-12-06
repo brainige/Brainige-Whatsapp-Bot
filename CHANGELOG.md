@@ -13,7 +13,9 @@ These changes will ship as **6.6.0** after the web dashboard is complete.
 - Added fail-closed dashboard startup for missing tokens and busy ports. The bot continues running if the dashboard cannot start.
 - Added bounded dashboard shutdown. Active requests receive a short grace period before remaining connections are closed.
 - Added real-socket dashboard tests for authentication, loopback binding, shutdown, busy ports, and token leaks.
-- Added React, Vite, and GSAP as local dependencies for the planned dashboard frontend. The dashboard makes no requests to outside hosts.
+- Added a React and Vite dashboard demo with Status, Console, Messages, Admin, and Review screens. It uses synthetic data and makes no requests to outside hosts.
+- Added local dashboard fonts and Lenis scrolling, with reduced-motion controls and native nested scrolling.
+- Added frontend helper and production-browser tests for dashboard controls, layouts, keyboard flows, dialogs, and local-only requests.
 
 ### Fixed
 

@@ -56,7 +56,7 @@ The review queue, miss log, and owner handoff reduce the risk of a small model g
 | Storage | `better-sqlite3`, JSON files |
 | Knowledge search | `@xenova/transformers`, `all-MiniLM-L6-v2` |
 | Local AI | LM Studio, Qwen3-1.7B by default |
-| Dashboard | React, Vite, and GSAP, currently in development |
+| Dashboard | React, Vite, Lenis, and local fonts; demo in development |
 
 ## Requirements
 
@@ -163,32 +163,47 @@ Send these commands from the admin number in any chat:
 
 ## The dashboard
 
-The local web dashboard is still under development. The current codebase includes only its server:
+The local web dashboard is still under development. The loopback-only server and the first Phase-1 design demo are included:
 
 - It runs inside the bot process and binds to `127.0.0.1` only. Other devices on your network can't reach it
-- Every route requires an `Authorization: Bearer YOUR_DASHBOARD_TOKEN` header. A missing header, wrong scheme, or wrong token returns the same bare `401`
+- Every route requires an `Authorization: Bearer <token>` header. A missing header, wrong scheme, or wrong token returns the same bare `401`
 - If you leave `DASHBOARD_TOKEN` empty or choose a busy port, the server won't start. It prints one clear error, and your bot continues running
 - Shutdown closes the listener and allows a short grace period for active requests. It then force-closes remaining connections so a browser tab can't hang Ctrl+C
 
-The only routes are `GET /health` and `GET /`. The health route returns uptime. You'll get a `503` from `/` because the frontend is not part of this release yet. Chat, VirusTotal, and log screens are planned next.
+The server routes are `GET /health` and `GET /`. The health route returns uptime. `/` serves the built frontend after `npm run build:dashboard`. You'll get a clean `503` when no build exists.
 
-You can try the health route while the bot is running. Replace the placeholder with your token:
+The current demo uses synthetic data only and includes Status, Console, Messages, Admin, and Review screens. No live bot data is connected, and demo actions do not change the bot or its data. Reduced-motion controls, native nested scrolling, and modal scroll locking are included.
+
+To open the demo without starting the bot:
 
 ```bash
-curl -H "Authorization: Bearer YOUR_DASHBOARD_TOKEN" http://127.0.0.1:7800/health
+npm run dev:dashboard
 ```
 
-Version 6.6.0 will add the dashboard screens.
+Then open `http://127.0.0.1:7801`. For the production build, run `npm run build:dashboard` and serve `src/dashboard/dist/` with any local static server.
+
+If you'd like to try the authenticated health route, start the bot first. Set `DASHBOARD_TOKEN` in your terminal to the same value used by the bot, then run:
+
+```bash
+curl -H "Authorization: Bearer $DASHBOARD_TOKEN" http://127.0.0.1:7800/health
+```
+
+Live data wiring and the remaining production screens will arrive in 6.6.0.
 
 ## Testing
 
-You can run the full suite with:
+You can run the full suite and the separate dashboard checks with:
 
 ```bash
 npm test
+npm run test:dashboard:frontend
+npm run test:dashboard:browser
+npm run test:dashboard:performance
 ```
 
-The test command runs 16 suites, including a boot suite. The boot suite starts the real `bot.js` with stubbed WhatsApp and checks a clean Ctrl+C shutdown.
+For normal verification, you'll only need `npm test`. Use the other commands when you'd like to rerun a dashboard check on its own.
+
+The full chain runs seventeen suites plus a boot suite. The boot suite starts the real `bot.js` with stubbed WhatsApp and checks a clean Ctrl+C shutdown. The dashboard checks cover frontend helpers, production-browser controls, keyboard and focus flows, dialogs, responsive layouts, reduced motion, local-only requests, and page scaling. The performance check is separate because frame cadence depends on the local browser and hardware.
 
 The suites run offline. They use test data, not your real WhatsApp session. WhatsApp, network access, and the embedding model are stubbed. Each suite snapshots and restores the project files it touches.
 
@@ -206,11 +221,12 @@ src/
   embeddings.js       all-MiniLM-L6-v2 wrapper
   humanNeeded.js      three-layer human-needed detection
   dashboard.js        the local dashboard server: auth, routes, fail-closed boot
+  dashboard/web/      the React dashboard demo and its local assets
   memory.js           chat memory, retention sweeps, flush timer
   admin.js            the self-chat command surface
   ...                 tracking, digest, notify, pause, reconnect, logging, db, text,
                       state, util, embedCache, handoff, mediaSend, misses
-test/                 the 16 suites plus their stubs
+test/                 the seventeen suites, boot checks, and their stubs
 ```
 
 ## Roadmap
@@ -243,7 +259,7 @@ If you find a bug or need a feature, use [GitHub Issues](https://github.com/brai
 
 **The dashboard prints `DISABLED`.** Set `DASHBOARD_TOKEN` and `DASHBOARD_PORT` in `.env`. You can also leave them empty and run without the dashboard.
 
-**`/` returns `503 frontend_not_built`.** The frontend is not included in this release yet.
+**`/` returns `503 frontend_not_built`.** Run `npm run build:dashboard`, then restart the bot so it can serve `src/dashboard/dist/index.html`.
 
 **A customer gets no reply.** Check `logs/human_needed.txt` and `logs/errors.txt`. The human-needed path may have paused the reply deliberately.
 
