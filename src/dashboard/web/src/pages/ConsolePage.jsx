@@ -16,6 +16,7 @@ import {
 } from '../data/demoLogic.mjs'
 
 const TAIL_INTERVAL_MS = 6000
+const NEW_ARRIVAL_TIMEOUT_MS = 1000
 
 function sampleTime() {
   return new Date().toLocaleTimeString('en-GB', {
@@ -44,7 +45,6 @@ export default function ConsolePage() {
   )
   const sourceCount = useMemo(() => rows.filter((row) => row.fileId === fileId).length, [rows, fileId])
   const viewState = resolvePreviewState(previewState, sourceCount)
-  const filtersActive = Boolean(query.trim()) || level !== 'all'
   const tailRunning = live && previewState === 'ready'
 
   const addSample = useCallback((announce = false) => {
@@ -62,7 +62,7 @@ export default function ConsolePage() {
     setRows((current) => appendLogLine(current, line, { live: true }))
     setLastAddedId(line.id)
     if (announce) {
-      setAnnouncement(`Sample line added to ${activeFile.fileName}. Current filters may affect its visibility.`)
+      setAnnouncement(`Sample line ${sequence + 1} added to ${activeFile.fileName}. Current filters may affect its visibility.`)
     }
   }, [fileId, activeFile.fileName])
 
@@ -71,6 +71,12 @@ export default function ConsolePage() {
     const timer = window.setInterval(() => addSample(false), TAIL_INTERVAL_MS)
     return () => window.clearInterval(timer)
   }, [tailRunning, addSample])
+
+  useEffect(() => {
+    if (lastAddedId === null) return undefined
+    const timer = window.setTimeout(() => setLastAddedId(null), NEW_ARRIVAL_TIMEOUT_MS)
+    return () => window.clearTimeout(timer)
+  }, [lastAddedId])
 
   const toggleTail = () => {
     setLive((current) => !current)
@@ -109,7 +115,7 @@ export default function ConsolePage() {
     panelContent = <DataStatePanel state="empty" title="No lines match these filters" description="Try a different level or search phrase. The synthetic rows are still retained." actionLabel="Clear log filters" onAction={clearFilters} />
   } else {
     panelContent = (
-      <ol className="log-list" aria-label={`Synthetic rows from ${activeFile.fileName}`} tabIndex={0}>
+      <ol className="log-list" aria-label={`Synthetic rows from ${activeFile.fileName}`} data-lenis-prevent tabIndex={0}>
         {visibleRows.map((row) => (
           <li
             key={row.id}
@@ -129,7 +135,6 @@ export default function ConsolePage() {
     <section className="demo-page console-page container" aria-labelledby="console-title">
       <header className="demo-page-header">
         <div>
-          <p className="eyebrow">Local operations · Slice 2 demo</p>
           <h1 id="console-title">Console and operation logs</h1>
           <p className="lead">Inspect a simulated tail across five operational log views.</p>
         </div>

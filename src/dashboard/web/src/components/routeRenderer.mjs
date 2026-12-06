@@ -1,12 +1,21 @@
 import { pointOnCurve, resolveRouteCurve } from '../data/demoLogic.mjs'
 
+function buildNodeIndex(nodes) {
+  const index = new Map()
+  for (const node of nodes) index.set(node.id, node)
+  return index
+}
+
 export function drawRouteScene(ctx, options) {
   const { width, height, nodes, routes, activeNodeId, pointer, time, mode, palette } = options
   ctx.clearRect(0, 0, width, height)
   if (!width || !height || nodes.length === 0) return
 
-  const byId = new Map(nodes.map((node) => [node.id, node]))
-  const strength = mode === 'ambient' ? 0.26 : mode === 'static' ? 0.58 : 0.94
+  // The scene owner caches this index across frames and updates the cached nodes'
+  // coordinates in place, so an index must never be rebuilt per draw. Only a
+  // caller that cannot supply one (direct/unit use) pays the rebuild.
+  const byId = options.byId instanceof Map ? options.byId : buildNodeIndex(nodes)
+  const strength = mode === 'static' ? 0.58 : 0.94
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
 
@@ -50,17 +59,22 @@ export function drawRouteScene(ctx, options) {
     ctx.stroke()
   }
 
-  if (pointer.active && mode === 'live') {
+  const pointerAlpha = Number.isFinite(pointer.influence)
+    ? pointer.influence
+    : pointer.active ? 1 : 0
+  if (pointerAlpha > 0.001 && mode === 'live') {
+    const px = Number.isFinite(pointer.renderX) ? pointer.renderX : pointer.x
+    const py = Number.isFinite(pointer.renderY) ? pointer.renderY : pointer.y
     ctx.beginPath()
-    ctx.arc(pointer.renderX, pointer.renderY, 11, 0, Math.PI * 2)
+    ctx.arc(px, py, 11, 0, Math.PI * 2)
     ctx.strokeStyle = palette.accent
-    ctx.globalAlpha = strength * 0.72
+    ctx.globalAlpha = strength * 0.72 * pointerAlpha
     ctx.lineWidth = 1.2
     ctx.stroke()
     ctx.beginPath()
-    ctx.arc(pointer.renderX, pointer.renderY, 2, 0, Math.PI * 2)
+    ctx.arc(px, py, 2, 0, Math.PI * 2)
     ctx.fillStyle = palette.accent
-    ctx.globalAlpha = strength * 0.9
+    ctx.globalAlpha = strength * 0.9 * pointerAlpha
     ctx.fill()
   }
 

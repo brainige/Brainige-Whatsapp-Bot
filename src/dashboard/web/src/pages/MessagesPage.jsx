@@ -14,6 +14,7 @@ import {
 } from '../data/demoLogic.mjs'
 
 const INCOMING_INTERVAL_MS = 8000
+const NEW_ARRIVAL_TIMEOUT_MS = 1000
 const CONVERSATION_FILTERS = [
   { id: 'all', label: 'All' },
   { id: 'dm', label: 'DMs' },
@@ -29,11 +30,15 @@ export default function MessagesPage() {
   const [kind, setKind] = useState('all')
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState(DEMO_CONVERSATIONS[0].id)
+  const [isThreadOpen, setIsThreadOpen] = useState(false)
   const [previewState, setPreviewState] = useState('ready')
   const [incomingLive, setIncomingLive] = useState(true)
   const [lastMessageId, setLastMessageId] = useState(null)
   const [announcement, setAnnouncement] = useState('')
   const sampleIndexRef = useRef(0)
+  const workspaceRef = useRef(null)
+  const threadFocusRequestedRef = useRef(false)
+  const restoreConversationFocusRef = useRef(null)
 
   const visibleConversations = useMemo(
     () => filterConversations(conversations, { kind, query }),
@@ -42,7 +47,6 @@ export default function MessagesPage() {
   const selected = resolveSelectedConversation(visibleConversations, selectedId)
   const resolvedSelectedId = selected?.id || null
   const viewState = resolvePreviewState(previewState, conversations.length)
-  const filtersActive = kind !== 'all' || Boolean(query.trim())
   const incomingRunning = incomingLive && previewState === 'ready' && Boolean(selected)
 
   useEffect(() => {
@@ -52,6 +56,39 @@ export default function MessagesPage() {
       setLastMessageId(null)
     }
   }, [resolvedSelectedId, selectedId])
+
+  useEffect(() => {
+    if (!isThreadOpen || !threadFocusRequestedRef.current) return
+    threadFocusRequestedRef.current = false
+    const workspace = workspaceRef.current
+    const backButton = workspace?.querySelector('.message-back')
+    if (!workspace || !backButton || backButton.getClientRects().length === 0) return
+    if (window.getComputedStyle(backButton).visibility === 'hidden') return
+    workspace.querySelector('.message-detail')?.focus()
+  }, [isThreadOpen, resolvedSelectedId])
+
+  useEffect(() => {
+    if (isThreadOpen || restoreConversationFocusRef.current === null) return
+    const conversationId = restoreConversationFocusRef.current
+    restoreConversationFocusRef.current = null
+    const buttons = workspaceRef.current?.querySelectorAll('[data-conversation-id]') ?? []
+    const selectedButton = Array.from(buttons).find((button) => button.dataset.conversationId === conversationId)
+    selectedButton?.focus()
+  }, [isThreadOpen, resolvedSelectedId])
+
+  // The thread-open flag only drives the mobile overlay layout (<=56.25rem, the
+  // same breakpoint as messages.css). Desktop shows both panels side by side,
+  // so crossing to desktop must clear the flag: left set, it hides the whole
+  // conversation list on the way back to mobile. Focus restoration is skipped
+  // for this reset because no conversation button was focused beforehand.
+  useEffect(() => {
+    const mobileQuery = window.matchMedia('(max-width: 56.25rem)')
+    const handleBreakpointChange = (event) => {
+      if (!event.matches) setIsThreadOpen(false)
+    }
+    mobileQuery.addEventListener('change', handleBreakpointChange)
+    return () => mobileQuery.removeEventListener('change', handleBreakpointChange)
+  }, [])
 
   const addIncoming = useCallback((announce = false) => {
     if (!selected) return
@@ -65,7 +102,7 @@ export default function MessagesPage() {
     }
     setConversations((current) => appendIncomingMessage(current, selected.id, message))
     setLastMessageId(message.id)
-    if (announce) setAnnouncement(`Sample incoming message added to ${selected.name}.`)
+    if (announce) setAnnouncement(`Sample incoming message ${sequence + 1} added to ${selected.name}.`)
   }, [selected])
 
   useEffect(() => {
@@ -73,6 +110,12 @@ export default function MessagesPage() {
     const timer = window.setInterval(() => addIncoming(false), INCOMING_INTERVAL_MS)
     return () => window.clearInterval(timer)
   }, [incomingRunning, addIncoming])
+
+  useEffect(() => {
+    if (lastMessageId === null) return undefined
+    const timer = window.setTimeout(() => setLastMessageId(null), NEW_ARRIVAL_TIMEOUT_MS)
+    return () => window.clearTimeout(timer)
+  }, [lastMessageId])
 
   const toggleIncoming = () => {
     setIncomingLive((current) => !current)
@@ -84,8 +127,15 @@ export default function MessagesPage() {
   }
 
   const selectConversation = (conversationId) => {
+    threadFocusRequestedRef.current = true
     setSelectedId(conversationId)
     setLastMessageId(null)
+    setIsThreadOpen(true)
+  }
+
+  const closeThread = () => {
+    restoreConversationFocusRef.current = resolvedSelectedId
+    setIsThreadOpen(false)
   }
 
   const clearFilters = () => {
@@ -111,9 +161,9 @@ export default function MessagesPage() {
     content = <DataStatePanel state="empty" title="No conversations match" description="No synthetic name or message matches the current type and search filters." actionLabel="Clear conversation filters" onAction={clearFilters} />
   } else {
     content = (
-      <div className="messages-workspace">
+      <div ref={workspaceRef} className={isThreadOpen ? 'messages-workspace is-thread-open' : 'messages-workspace'}>
         <ConversationList conversations={visibleConversations} selectedId={resolvedSelectedId} onSelect={selectConversation} />
-        <MessageThread conversation={selected} lastMessageId={lastMessageId} onAnimationComplete={() => setLastMessageId(null)} />
+        <MessageThread conversation={selected} lastMessageId={lastMessageId} onAnimationComplete={() => setLastMessageId(null)} onBack={closeThread} />
       </div>
     )
   }
@@ -122,7 +172,6 @@ export default function MessagesPage() {
     <section className="demo-page messages-page container" aria-labelledby="messages-title">
       <header className="demo-page-header">
         <div>
-          <p className="eyebrow">Message operations · Slice 2 demo</p>
           <h1 id="messages-title">Incoming messages</h1>
           <p className="lead">Browse synthetic DM and group histories with local sample arrivals.</p>
         </div>

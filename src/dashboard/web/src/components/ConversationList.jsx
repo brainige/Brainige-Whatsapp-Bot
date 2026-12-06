@@ -4,7 +4,7 @@ export default function ConversationList({ conversations, selectedId, onSelect }
       <p className="conversation-count" aria-live="polite">
         {conversations.length} sample {conversations.length === 1 ? 'conversation' : 'conversations'}
       </p>
-      <ul className="conversation-list">
+      <ul className="conversation-list" data-lenis-prevent>
         {conversations.map((conversation) => {
           const selected = conversation.id === selectedId
           return (
@@ -13,6 +13,7 @@ export default function ConversationList({ conversations, selectedId, onSelect }
                 type="button"
                 className={selected ? 'is-selected' : ''}
                 aria-pressed={selected}
+                data-conversation-id={conversation.id}
                 onClick={() => onSelect(conversation.id)}
               >
                 <span className="conversation-item-topline">

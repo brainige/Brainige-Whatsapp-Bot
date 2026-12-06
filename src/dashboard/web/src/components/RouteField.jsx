@@ -20,10 +20,11 @@ export default function RouteField({ live, paused }) {
   const canvasRef = useRef(null)
   const apiRef = useRef(null)
   const activeNodeRef = useRef('bot')
-  const optionsRef = useRef({ live, paused, heroVisible: true })
+  const optionsRef = useRef({ live, paused, heroVisible: false })
   const [layout, setLayout] = useState({ width: 0, height: 0, nodes: [] })
   const [activeNode, setActiveNode] = useState('bot')
-  const [heroVisible, setHeroVisible] = useState(true)
+  const [heroVisible, setHeroVisible] = useState(false)
+  const [region, setRegion] = useState(null)
 
   useEffect(() => {
     optionsRef.current = { live, paused, heroVisible }
@@ -31,51 +32,126 @@ export default function RouteField({ live, paused }) {
   }, [live, paused, heroVisible])
 
   useEffect(() => {
-    if (!live) { setHeroVisible(true); return undefined }
-    const hero = document.querySelector('[data-route-hero]')
-    if (!hero) return undefined
-    const observer = new IntersectionObserver(([entry]) => setHeroVisible(entry.isIntersecting), { threshold: 0.12 })
-    observer.observe(hero)
+    const nextRegion = live
+      ? document.querySelector('[data-route-hero] .route-map-region')
+      : hostRef.current
+    setRegion(nextRegion)
+    setHeroVisible(false)
+    if (!nextRegion) return undefined
+
+    const observer = new IntersectionObserver(([entry]) => {
+      setHeroVisible(entry.isIntersecting)
+    }, { threshold: 0.01 })
+    observer.observe(nextRegion)
     return () => observer.disconnect()
   }, [live])
 
   useEffect(() => {
     const host = hostRef.current
     const canvas = canvasRef.current
+    if (!host || !canvas) return undefined
     const ctx = canvas.getContext('2d')
+    if (!ctx) return undefined
+
     const reducedQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
     const fineQuery = window.matchMedia('(hover: hover) and (pointer: fine)')
-    const pointer = { x: 0, y: 0, renderX: 0, renderY: 0, active: false }
+    const pointer = {
+      x: 0,
+      y: 0,
+      renderX: 0,
+      renderY: 0,
+      active: false,
+      influence: 0,
+      hasPosition: false,
+    }
     const springX = { x: 0, v: 0 }
     const springY = { x: 0, v: 0 }
     let palette = readPalette()
-    let sceneLayout = { width: 0, height: 0, nodes: [] }
+    let localNodes = []
+    let layoutKey = ''
+    const sceneLayout = { width: 0, height: 0, nodes: [] }
+    // Scene nodes and their id index are cached across frames. Only coordinates
+    // are rewritten, and only when the region's viewport offset actually moves,
+    // so the hot loop allocates nothing and rebuilds no map per draw.
+    let sceneNodes = []
+    let sceneBase = []
+    let sceneIndex = new Map()
+    let sceneOffsetLeft = null
+    let sceneOffsetTop = null
     let frameId = 0
+    let scrollFrameId = 0
     let last = 0
+    // Host size is cached by measure() (resize-driven) so a rendered frame reads
+    // geometry only for the region, and only once.
     let time = 18
     let pointerAttached = false
     let disposed = false
     let hidden = document.hidden
 
+    const getPlan = () => getMotionPlan({
+      ...optionsRef.current,
+      hidden,
+      reduced: reducedQuery.matches,
+    })
+    const buildScene = () => {
+      // Copies are rebuilt only when the region's layout itself changed; hot
+      // frames mutate the cached copies in place instead of allocating new ones.
+      sceneNodes = localNodes.map((node) => ({ ...node }))
+      sceneBase = localNodes.map((node) => ({ x: node.x, y: node.y }))
+      sceneIndex = new Map(sceneNodes.map((node) => [node.id, node]))
+      sceneOffsetLeft = null
+      sceneOffsetTop = null
+    }
+    const updateScene = () => {
+      if (!region || sceneNodes.length === 0) {
+        sceneLayout.nodes = []
+        return
+      }
+      // The single geometry read of a rendered frame. A moved region rewrites the
+      // cached copies in place; an unmoved region leaves the coordinates as-is.
+      const rect = region.getBoundingClientRect()
+      if (rect.left !== sceneOffsetLeft || rect.top !== sceneOffsetTop) {
+        sceneOffsetLeft = rect.left
+        sceneOffsetTop = rect.top
+        for (let i = 0; i < sceneNodes.length; i += 1) {
+          sceneNodes[i].x = sceneBase[i].x + rect.left
+          sceneNodes[i].y = sceneBase[i].y + rect.top
+        }
+      }
+      sceneLayout.nodes = sceneNodes
+    }
     const draw = (mode) => {
+      updateScene()
       drawRouteScene(ctx, {
         ...sceneLayout,
         routes: ROUTE_DEFINITIONS,
         activeNodeId: activeNodeRef.current,
+        byId: sceneIndex,
         pointer,
         time,
         mode,
         palette,
       })
     }
-
+    const resetPointer = () => {
+      pointer.active = false
+      pointer.influence = 0
+      pointer.hasPosition = false
+      springX.v = 0
+      springY.v = 0
+    }
     const onPointerMove = (event) => {
       pointer.x = event.clientX
       pointer.y = event.clientY
-      if (!pointer.active) {
-        springX.x = pointer.x; springY.x = pointer.y
-        pointer.renderX = pointer.x; pointer.renderY = pointer.y
+      if (!pointer.hasPosition || (!pointer.active && pointer.influence === 0)) {
+        springX.x = pointer.x
+        springX.v = 0
+        springY.x = pointer.y
+        springY.v = 0
+        pointer.renderX = pointer.x
+        pointer.renderY = pointer.y
       }
+      pointer.hasPosition = true
       pointer.active = true
     }
     const onPointerLeave = () => { pointer.active = false }
@@ -83,85 +159,173 @@ export default function RouteField({ live, paused }) {
     const frame = (now) => {
       frameId = 0
       if (disposed) return
-      const plan = getMotionPlan({ ...optionsRef.current, hidden, reduced: reducedQuery.matches })
-      if (plan.fps === 0) { draw('static'); return }
-      if (last && now - last < 1000 / plan.fps) { frameId = requestAnimationFrame(frame); return }
+      const plan = getPlan()
+      if (plan.mode !== 'live') {
+        draw('static')
+        return
+      }
       const delta = last ? Math.min(50, now - last) : 16.7
       last = now
       time += delta / 1000
-      if (pointer.active && plan.pointer) {
+      if (plan.pointer && (pointer.active || pointer.influence > 0)) {
         const next = advancePointerFrame(pointer, springX, springY, delta)
-        springX.x = next.springX.x; springX.v = next.springX.v
-        springY.x = next.springY.x; springY.v = next.springY.v
-        pointer.renderX = next.renderX; pointer.renderY = next.renderY
+        springX.x = next.springX.x
+        springX.v = next.springX.v
+        springY.x = next.springY.x
+        springY.v = next.springY.v
+        pointer.renderX = next.renderX
+        pointer.renderY = next.renderY
+        pointer.influence = next.influence
       }
-      draw(plan.mode)
+      draw('live')
       frameId = requestAnimationFrame(frame)
     }
 
     const sync = () => {
       if (disposed) return
-      const plan = getMotionPlan({ ...optionsRef.current, hidden, reduced: reducedQuery.matches })
-      const shouldListen = plan.pointer && fineQuery.matches
+      const plan = getPlan()
+      const shouldListen = plan.mode === 'live' && plan.pointer && fineQuery.matches
       if (shouldListen && !pointerAttached) {
         window.addEventListener('pointermove', onPointerMove, { passive: true })
+        window.addEventListener('blur', onPointerLeave)
         document.documentElement.addEventListener('pointerleave', onPointerLeave)
         pointerAttached = true
       } else if (!shouldListen && pointerAttached) {
         window.removeEventListener('pointermove', onPointerMove)
+        window.removeEventListener('blur', onPointerLeave)
         document.documentElement.removeEventListener('pointerleave', onPointerLeave)
         pointerAttached = false
         pointer.active = false
       }
-      if (plan.fps === 0) {
+      // Only the visible hero animates. Other routes redraw on invalidation.
+      if (plan.mode !== 'live') {
         cancelAnimationFrame(frameId)
         frameId = 0
         last = 0
+        resetPointer()
         draw('static')
-      } else if (!frameId) {
-        last = 0
-        frameId = requestAnimationFrame(frame)
+      } else {
+        // Live owns every draw: drop any queued static redraw before the rAF loop.
+        if (scrollFrameId) {
+          cancelAnimationFrame(scrollFrameId)
+          scrollFrameId = 0
+        }
+        if (!frameId) {
+          last = 0
+          frameId = requestAnimationFrame(frame)
+        }
       }
     }
 
-    const resize = () => {
+    const measure = () => {
       const width = host.clientWidth
       const height = host.clientHeight
       const backing = getCanvasLayout(width, height, window.devicePixelRatio)
-      canvas.width = backing.width
-      canvas.height = backing.height
+      if (canvas.width !== backing.width) canvas.width = backing.width
+      if (canvas.height !== backing.height) canvas.height = backing.height
       ctx.setTransform(backing.dpr, 0, 0, backing.dpr, 0, 0)
-      sceneLayout = { width, height, nodes: getRouteNodes(width, height) }
+      sceneLayout.width = width
+      sceneLayout.height = height
+
+      const regionWidth = region?.clientWidth || 0
+      const regionHeight = region?.clientHeight || 0
+      localNodes = regionWidth && regionHeight
+        ? getRouteNodes(regionWidth, regionHeight, {
+            viewportWidth: window.innerWidth,
+          })
+        : []
+      const nextLayoutKey = [
+        regionWidth,
+        regionHeight,
+        window.innerWidth,
+        ...localNodes.flatMap((node) => [node.x, node.y]),
+      ].join(':')
+      if (nextLayoutKey !== layoutKey) {
+        layoutKey = nextLayoutKey
+        setLayout({ width: regionWidth, height: regionHeight, nodes: localNodes })
+        buildScene()
+      } else if (sceneNodes.length === 0) {
+        buildScene()
+      }
       palette = readPalette()
-      setLayout(sceneLayout)
       sync()
     }
-    const onVisibility = () => { hidden = document.hidden; last = 0; sync() }
+    const onVisibility = () => {
+      hidden = document.hidden
+      last = 0
+      sync()
+    }
     const onMotionChange = () => sync()
-    const resizeObserver = new ResizeObserver(resize)
+    // A native scroll never draws live. In live mode the running rAF redraws the
+    // moving canvas anyway; in static/paused/reduced mode every scroll event in a
+    // frame coalesces into a single static redraw so the canvas and the portaled
+    // route nodes stay aligned.
+    const onNativeScroll = () => {
+      if (disposed || !region) return
+      if (getPlan().mode === 'live') {
+        // The running rAF is the only live draw; a scroll must not add one.
+        cancelAnimationFrame(scrollFrameId)
+        scrollFrameId = 0
+        return
+      }
+      if (scrollFrameId) return
+      scrollFrameId = requestAnimationFrame(() => {
+        scrollFrameId = 0
+        if (disposed) return
+        draw('static')
+      })
+    }
+    // devicePixelRatio can change with the CSS size unchanged (zoom, display move).
+    // A listener is armed for the CURRENT ratio; when it fires, the old query is
+    // dropped and a fresh one armed for the new ratio, so exactly one is live.
+    let dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+    let dprListenerAttached = false
+    const armDprListener = () => {
+      if (dprQuery) dprQuery.removeEventListener('change', onDprChange)
+      dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+      dprQuery.addEventListener('change', onDprChange)
+      dprListenerAttached = true
+    }
+    const onDprChange = () => {
+      measure()
+      armDprListener()
+    }
+    armDprListener()
+    const resizeObserver = new ResizeObserver(measure)
     resizeObserver.observe(host)
+    if (region) resizeObserver.observe(region)
+    window.addEventListener('resize', measure)
+    window.addEventListener('scroll', onNativeScroll, { passive: true })
     document.addEventListener('visibilitychange', onVisibility)
     reducedQuery.addEventListener('change', onMotionChange)
     fineQuery.addEventListener('change', onMotionChange)
     apiRef.current = { sync }
-    resize()
+    measure()
 
     return () => {
       disposed = true
       cancelAnimationFrame(frameId)
+      cancelAnimationFrame(scrollFrameId)
       resizeObserver.disconnect()
+      window.removeEventListener('resize', measure)
+      window.removeEventListener('scroll', onNativeScroll)
       document.removeEventListener('visibilitychange', onVisibility)
       reducedQuery.removeEventListener('change', onMotionChange)
       fineQuery.removeEventListener('change', onMotionChange)
+      if (dprListenerAttached) {
+        dprQuery?.removeEventListener('change', onDprChange)
+        dprListenerAttached = false
+      }
       if (pointerAttached) {
         window.removeEventListener('pointermove', onPointerMove)
+        window.removeEventListener('blur', onPointerLeave)
         document.documentElement.removeEventListener('pointerleave', onPointerLeave)
       }
       apiRef.current = null
       canvas.width = 0
       canvas.height = 0
     }
-  }, [])
+  }, [region])
 
   const selectNode = (id) => {
     activeNodeRef.current = id
@@ -182,20 +346,20 @@ export default function RouteField({ live, paused }) {
     document.getElementById(`route-node-${node.id}`)?.focus()
   }
 
-  const showNodes = live && heroVisible && layout.nodes.length > 0
+  const showNodes = live && region && layout.nodes.length > 0
   const active = layout.nodes.find((node) => node.id === activeNode)
   const activeRoutes = ROUTE_DEFINITIONS.filter((route) => route.from === activeNode || route.to === activeNode)
 
   return (
     <>
-      <div ref={hostRef} className={`route-field ${live && heroVisible ? 'is-live' : 'is-ambient'}`} aria-hidden="true">
+      <div ref={hostRef} className={`route-field ${live && heroVisible && !paused ? 'is-live' : 'is-ambient'}`} aria-hidden="true">
         <canvas ref={canvasRef} />
       </div>
       {showNodes && createPortal(
         <div className="route-node-layer">
           <div className="route-readout" aria-live="polite">
             <span>{active?.label}</span>
-            <p>{activeRoutes.length} sample paths. Move your pointer or focus a node.</p>
+            <p>{activeRoutes.length} sample paths. Choose a node to inspect its sample paths.</p>
           </div>
           {layout.nodes.map((node, index) => (
             <button
@@ -215,11 +379,11 @@ export default function RouteField({ live, paused }) {
               <span>{node.shortLabel}</span>
             </button>
           ))}
-          <ul className="visually-hidden" aria-label="Message route descriptions">
-            {ROUTE_DEFINITIONS.map((route) => <li key={route.id}>{route.label}</li>)}
+          <ul className="visually-hidden" aria-label={`${active?.label ?? 'Selected node'} sample message routes`}>
+            {activeRoutes.map((route) => <li key={route.id}>{route.label}</li>)}
           </ul>
         </div>,
-        document.body,
+        region,
       )}
     </>
   )

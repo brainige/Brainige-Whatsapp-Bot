@@ -150,23 +150,34 @@ A local web dashboard is being built in phases. The loopback-only server and the
 - I keep the dashboard switched off unless I'm actively debugging something
 - Shutdown closes the listener, waits a short grace window for in-flight requests, then force-closes stragglers, so an abandoned browser tab can never hang a Ctrl+C
 
-The server routes today are `GET /health` and `GET /`. `/health` answers with uptime, and `/` serves the built frontend after `npm run build:dashboard` (or a clean `503` when no build exists). The current demo uses synthetic data only: Status and its interactive message-route field, Console, and Messages are built; Admin and Review remain clearly marked placeholders in this slice. Console and Messages simulate log tails and incoming messages locally. No live bot data is connected.
+The server routes today are `GET /health` and `GET /`. `/health` answers with uptime, and `/` serves the built frontend after `npm run build:dashboard` (or a clean `503` when no build exists). The current demo uses synthetic data only and includes Status with its interactive message-route field, Console, Messages, Admin, and Review. Console and Messages simulate log tails and incoming messages locally. Admin and Review preview local demo actions only. No live bot data is connected. Wheel scrolling is smoothed only while active on devices that allow motion, so quiet pages have no idle scrolling loop. Touch and nested scrollers stay native, and modal dialogs lock backdrop scrolling while keeping their own overflow reachable. Reduced-motion and pause controls are included.
 
-Try it once the bot is running:
+To open the demo without starting the bot:
+
+```bash
+npm run dev:dashboard
+```
+
+Then open `http://127.0.0.1:7801`. For the production build, run `npm run build:dashboard` and serve `src/dashboard/dist/` with any local static server.
+
+Try the authenticated server once the bot is running:
 
 ```bash
 curl -H "Authorization: Bearer $DASHBOARD_TOKEN" http://127.0.0.1:7800/health
 ```
 
-The remaining working screens arrive in 6.6.0.
+Live data wiring and the remaining production screens arrive in 6.6.0.
 
 ## Testing
 
 ```bash
 npm test
+npm run test:dashboard:frontend
+npm run test:dashboard:browser
+npm run test:dashboard:performance
 ```
 
-617 checks across sixteen suites, plus a boot suite that starts the real `bot.js` with stubbed WhatsApp and proves a clean Ctrl+C shutdown. Everything runs offline: WhatsApp, the network and the embedding model are stubbed, the suite finishes in seconds, and it never touches your real session or data. It snapshots and restores every project file it touches, so a test run leaves the project exactly as it found it.
+The full chain runs seventeen suites, plus a boot suite that starts the real `bot.js` with stubbed WhatsApp and proves a clean Ctrl+C shutdown. The verified full run passes 665 checks with zero failures. The dashboard checks include 47 pure frontend checks and 26 production-browser checks covering real controls, keyboard/focus, dialog flows, backdrop scroll locking, responsive layouts, reduced motion, enabled and disabled hover states, local-only requests, and 2x page scaling. Everything runs offline: WhatsApp, the network and the embedding model are stubbed, the suite never touches your real session or data, and project files are snapshotted and restored. `npm run test:dashboard:browser` rebuilds the frontend before starting its isolated loopback server and local Chrome. `npm run test:dashboard:performance` is a separate 18-check rendering probe covering canvas, buttons, navigation, route nodes, filters, scrolling, skeletons, row arrivals, and frame instrumentation; it is not part of the normal test chain because frame cadence depends on the local browser and hardware.
 
 ## Project layout
 
@@ -187,7 +198,7 @@ src/
   admin.js            the self-chat command surface
   ...                 tracking, digest, notify, pause, reconnect, logging, db, text,
                       state, util, embedCache, handoff, mediaSend, misses
-test/                 the sixteen suites plus their stubs
+test/                 the seventeen suites, boot checks and their stubs
 ```
 
 ## Roadmap

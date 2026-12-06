@@ -1,10 +1,15 @@
 import { DEMO_META, NAV_ITEMS } from '../data/demoData.mjs'
 import Icon, { BrandMark } from './Icons.jsx'
 
+function skipToContent(event) {
+  event.preventDefault()
+  document.getElementById('main-content')?.focus()
+}
+
 export default function AppShell({ routeId, paused, reduced, onToggleMotion, children }) {
   return (
     <div className="app-shell">
-      <a className="skip-link" href="#main-content">Skip to content</a>
+      <a className="skip-link" href="#main-content" onClick={skipToContent}>Skip to content</a>
       <header className="app-header">
         <a className="brand" href="#/status" aria-label="Brainige dashboard home">
           <BrandMark />
