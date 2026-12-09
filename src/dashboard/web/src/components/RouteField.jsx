@@ -359,7 +359,7 @@ export default function RouteField({ live, paused }) {
         <div className="route-node-layer">
           <div className="route-readout" aria-live="polite">
             <span>{active?.label}</span>
-            <p>{activeRoutes.length} sample paths. Choose a node to inspect its sample paths.</p>
+            <p>{activeRoutes.length} message routes. Choose a node to inspect its message routes.</p>
           </div>
           {layout.nodes.map((node, index) => (
             <button
@@ -379,7 +379,7 @@ export default function RouteField({ live, paused }) {
               <span>{node.shortLabel}</span>
             </button>
           ))}
-          <ul className="visually-hidden" aria-label={`${active?.label ?? 'Selected node'} sample message routes`}>
+          <ul className="visually-hidden" aria-label={`${active?.label ?? 'Selected node'} message routes`}>
             {activeRoutes.map((route) => <li key={route.id}>{route.label}</li>)}
           </ul>
         </div>,

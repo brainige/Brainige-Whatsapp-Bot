@@ -53,6 +53,7 @@ function restoreFile(p, content) {
 async function main() {
     /* ── snapshots: the real project files must survive this test ── */
     const { PATHS, KB_FULL_SCAN_MAX, KB_CANDIDATE_POOL, MEDIA_MAX_BYTES, EMBED_CACHE_MAX, LLM_DONT_KNOW } = require("../src/config")
+    const { MISSES_LOG } = require("../src/misses")
     const snapKnowledge = snapshotFile(PATHS.KNOWLEDGE)
     const snapKnowledgeBak = snapshotFile(PATHS.KNOWLEDGE + ".bak")
     const snapCache = snapshotFile(PATHS.EMBED_CACHE)
@@ -61,6 +62,7 @@ async function main() {
     const snapSettingsBak = snapshotFile(PATHS.SETTINGS + ".bak")   // saveJSON keeps .bak for settings/memory now
     const snapMemoryBak = snapshotFile(PATHS.MEMORY + ".bak")
     const snapProcessedIds = snapshotFile(PATHS.PROCESSED_IDS)
+    const snapMisses = snapshotFile(MISSES_LOG)
 
     const state = require("../src/state")
     const text = require("../src/text")
@@ -342,6 +344,8 @@ async function main() {
         path.join(PATHS.MEDIA_CHATS, "0000000000"),
     ]) { try { fs.removeSync(f) } catch { } }
 
+    restoreFile(MISSES_LOG, snapMisses)
+    check("misses.txt restored to its pre-run state", snapshotFile(MISSES_LOG) === snapMisses)
     check("cleanup done (files restored, test rows removed)", true)
 
     console.log("\n═══════════════════════════════")

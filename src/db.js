@@ -5,6 +5,7 @@ const Database = require("better-sqlite3")
 const { PATHS, saveJSON } = require("./config")
 const state = require("./state")
 const { logError } = require("./logging")
+const { publish } = require("./eventBus")
 
 const convoDB = new Database(PATHS.CONVO_DB)
 convoDB.prepare(`
@@ -104,7 +105,7 @@ reviewDB.prepare(`
 
 // WAL journal mode + NORMAL sync for all three databases — no disk-fsync on
 // every message insert. Creates transient -wal/-shm sidecar files
-// (checkpointed on clean close; !backup checkpoints explicitly).
+// (checkpointed on clean close; !backup uses SQLite's consistent online backup API).
 // Crash-safety is preserved: SQLite recovers the WAL on open.
 for (const dbw of [convoDB, knowledgeDB, reviewDB]) {
     try { dbw.pragma("journal_mode = WAL"); dbw.pragma("synchronous = NORMAL") } catch { }
@@ -132,11 +133,17 @@ function reviewAdd(q, a, ctx) {
         const dup = reviewFindByQuestionStmt.get(q)
         if (dup) return { id: dup.id, deduped: true }
         const info = reviewInsertStmt.run(q, a, ctx || "", Date.now())
+        publish("review", { action: "added", id: info.lastInsertRowid, deduped: false })
         return { id: info.lastInsertRowid, deduped: false }
     } catch { return null }
 }
 function reviewDelete(id) {
-    try { reviewDB.prepare("DELETE FROM pending WHERE id = ?").run(id); return true } catch { return false }
+    try {
+        const info = reviewDB.prepare("DELETE FROM pending WHERE id = ?").run(id)
+        const removed = info.changes > 0
+        if (removed) publish("review", { action: "deleted", id })
+        return removed
+    } catch { return false }
 }
 
 function saveConversation(user, msg, direction) {

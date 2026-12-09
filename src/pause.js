@@ -67,10 +67,11 @@ function isUserPaused(jid) {
 
 function isGloballyPaused() { return Date.now() < state.globalPauseUntil }
 
-function setGlobalPause(until) {
+function setGlobalPause(until, persist = true) {
     state.globalPauseUntil = until
     state.settings.globalPauseUntil = until
-    saveSettings()
+    if (persist) return saveSettings()
+    return true
 }
 
 function isInDND() {

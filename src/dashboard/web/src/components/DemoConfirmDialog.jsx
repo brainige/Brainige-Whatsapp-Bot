@@ -1,8 +1,11 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 export default function DemoConfirmDialog({ pending, onCancel, onConfirm }) {
   const dialogRef = useRef(null)
   const isOpen = Boolean(pending)
+  const [typedPhrase, setTypedPhrase] = useState('')
+  useEffect(() => { setTypedPhrase('') }, [pending?.title, pending?.confirmPhrase])
+  const phraseMatches = !pending?.confirmPhrase || typedPhrase === pending.confirmPhrase
   // Latest-value refs: the close listener below is attached once on mount, so
   // it always reads the current pending state and the current onCancel.
   const pendingRef = useRef(pending)
@@ -39,10 +42,20 @@ export default function DemoConfirmDialog({ pending, onCancel, onConfirm }) {
     }
 
     const previousOverflow = document.body.style.overflow
+    const previousScrollY = window.scrollY
     if (!dialog.open) dialog.showModal()
     document.body.style.overflow = 'hidden'
+    // Native autofocus and an already-running smooth-scroll frame can otherwise
+    // move the page just after the modal opens. Hold only the window position;
+    // nested dialog scrolling remains native and unaffected.
+    const holdPagePosition = () => {
+      if (window.scrollY !== previousScrollY) window.scrollTo(0, previousScrollY)
+    }
+    holdPagePosition()
+    window.addEventListener('scroll', holdPagePosition, { passive: true })
 
     return () => {
+      window.removeEventListener('scroll', holdPagePosition)
       document.body.style.overflow = previousOverflow
       if (dialog.open) dialog.close()
     }
@@ -61,12 +74,15 @@ export default function DemoConfirmDialog({ pending, onCancel, onConfirm }) {
           <h2 id="demo-confirm-title">{pending.title}</h2>
           <p id="demo-confirm-description">{pending.description}</p>
           {pending.command && <code className="demo-confirm-command">{pending.command}</code>}
-          <p className="demo-confirm-note">Preview only. Your bot, chats, settings and files stay unchanged.</p>
-          <form className="demo-confirm-actions" method="dialog">
-            <button className="button button--quiet" type="submit" value="cancel" autoFocus>Cancel</button>
-            <button className={`button ${pending.tone === 'danger' ? 'button--danger' : 'button--primary'}`} type="button" onClick={onConfirm}>
-              {pending.confirmLabel}
-            </button>
+          <p className="demo-confirm-note">{pending.note || 'This executes one live action. No automatic retry is made.'}</p>
+          <form className="demo-confirm-actions" method="dialog" onSubmit={(event) => { event.preventDefault(); if (phraseMatches) onConfirm(typedPhrase) }}>
+            {pending.confirmPhrase && <div className="control-field confirm-phrase-field"><label htmlFor="confirm-phrase">Type {pending.confirmPhrase} to confirm</label><input id="confirm-phrase" className="control-input" type="text" value={typedPhrase} onChange={(event) => setTypedPhrase(event.target.value)} autoComplete="off" autoFocus aria-describedby="confirm-phrase-hint" /><p id="confirm-phrase-hint" className="field-hint">Exact uppercase phrase required. Nothing is sent until it matches.</p></div>}
+            <div className="demo-confirm-buttons">
+              <button className="button button--quiet" type="button" value="cancel" autoFocus={!pending.confirmPhrase} onClick={onCancel}>Cancel</button>
+              <button className={`button ${pending.tone === 'danger' ? 'button--danger' : 'button--primary'}`} type="submit" disabled={!phraseMatches}>
+                {pending.confirmLabel}
+              </button>
+            </div>
           </form>
         </div>
       )}

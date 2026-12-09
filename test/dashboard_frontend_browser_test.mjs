@@ -20,6 +20,8 @@ import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import puppeteer from 'puppeteer'
+import { ADMIN_GROUPS } from '../src/dashboard/web/src/data/adminData.mjs'
+import { buildAdminRequest } from '../src/dashboard/web/src/data/adminRequests.mjs'
 
 // page.evaluate/$eval below execute only fixed test-authored functions against
 // the synthetic loopback demo. No page text or untrusted string is evaluated.
@@ -48,54 +50,233 @@ const CONTENT_TYPES = {
 }
 
 function startStaticServer(root) {
-  if (!existsSync(root)) {
-    throw new Error(`Dashboard build not found at ${root}. Run "npm run build:dashboard" first.`)
+  if (!existsSync(root)) throw new Error(`Dashboard build not found at ${root}. Run "npm run build:dashboard" first.`)
+  const requests = []
+  const streams = new Set()
+  const tickets = new Set()
+  let ticketCounter = 0
+  let failure = null
+  let heldMutation = null
+  const heldGets = new Map()
+  const messages = {
+    'chat-dm': [
+      { id: 'dm-them', direction: 'them', time: '2026-12-07T09:00:00Z', body: 'Hours question', media: null, replyTo: null },
+      { id: 'dm-bot', direction: 'bot', time: '2026-12-07T09:01:00Z', body: 'Hours answer', media: null, replyTo: null },
+      { id: 'dm-you', direction: 'you', time: '2026-12-07T09:02:00Z', body: 'Owner note', media: 'Image attachment note', replyTo: 'Hours answer' },
+    ],
+    'chat-group': [
+      { id: 'group-them', direction: 'them', time: '2026-12-07T10:00:00Z', body: 'Group question', media: null, replyTo: null },
+      { id: 'group-bot', direction: 'bot', time: '2026-12-07T10:01:00Z', body: 'Group answer', media: null, replyTo: null },
+      { id: 'group-you', direction: 'you', time: '2026-12-07T10:02:00Z', body: 'Group owner note', media: null, replyTo: null },
+    ],
+  }
+  const state = {
+    messages,
+    chats: [
+      { id: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: 'Owner note', time: '2026-12-07T09:02:00Z', timestamp: 2, direction: 'you', messageCount: 3 },
+      { id: 'chat-group', kind: 'group', name: 'Group · Unit planning', preview: 'Group owner note', time: '2026-12-07T10:02:00Z', timestamp: 1, direction: 'you', messageCount: 3 },
+    ],
+    logs: Object.fromEntries(['errors', 'errors-old', 'admin', 'human-needed', 'misses'].map((fileId) => [fileId, [
+      { id: `${fileId}-2`, fileId, time: '2026-12-07T10:02:00Z', level: 'INFO', message: `${fileId} latest unit row` },
+      { id: `${fileId}-1`, fileId, time: '2026-12-07T10:01:00Z', level: fileId === 'errors' ? 'ERROR' : 'DEBUG', message: `${fileId} earlier unit row with a deliberately long wrapped message ${'x'.repeat(180)}` },
+    ]])),
+    vt: [
+      { id: 'vt-safe', ts: '2026-12-07T10:00:00Z', from: '12…90', name: 'Safe sender', chat: 'dm', chatName: 'DM safe', url: 'https://safe.invalid/path', verdict: 'safe' },
+      { id: 'vt-bad', ts: '2026-12-07T10:01:00Z', from: '12…91', name: 'Bad sender', chat: 'group', chatName: 'Group watch', url: 'https://malicious.invalid/path', verdict: 'malicious' },
+      { id: 'vt-unknown', ts: '2026-12-07T10:02:00Z', from: '12…92', name: 'Unknown sender', chat: 'dm', chatName: 'DM unknown', url: 'https://unchecked.invalid/path', verdict: 'not_checked' },
+    ],
+    review: [
+      { id: 101, question: 'Weekend hours?', answer: 'Ten until four.', context: 'Full context one', source: 'Unit learning', createdAt: '2026-12-07T10:00:00Z', timestamp: 1 },
+      { id: 102, question: 'Read guide.invalid', answer: 'Open guide.invalid/path', context: 'Full link context', source: 'Unit learning', createdAt: '2026-12-07T10:01:00Z', timestamp: 2 },
+      { id: 103, question: 'Can I pay by UPI?', answer: 'Payment details.', context: 'Full payment context', source: 'Unit learning', createdAt: '2026-12-07T10:02:00Z', timestamp: 3 },
+    ],
+    misses: [{ q: 'Unanswered unit question', count: 2 }],
+    lists: { blacklist: ['12345@c.us'], learnBlock: ['23456@c.us'], groupWhitelist: ['34567@g.us'], groupBlacklist: ['45678@g.us'] },
+    knowledgeEntries: 12,
+    serverTime: '2026-12-07T10:03:00Z',
+  }
+  let partialBatchIds = null
+  const statsPayload = () => ({
+    ok: true,
+    stats: {
+      knowledge_entries: state.knowledgeEntries, embedded_entries: 10, pending_review: state.review.length, users_in_memory: 4,
+      active_contexts: 2, dm_messages: 20, group_messages: 8, llm_calls: 3, knowledge_hits: 15,
+      semantic_ready: true, llm_available: true, learning: true, blacklisted_users: 1, learn_blocked: 1,
+      whitelisted_groups: 2, blocked_groups: 0, dnd: { enabled: true, start: '23:00', end: '07:00' },
+      dry_run: false, quiet: false, debug: true, global_pause_until: 0, globally_paused: false,
+      top_used: [{ message: 'Hours question', uses: 4 }],
+    },
+    digest_text: 'Daily digest\n20 DM messages\n8 group messages',
+    contexts: [{ id: '12…90', messages: 4, age_s: 30, tone: 'neutral' }],
+    handoffs: [{ id: '12…91', remaining_s: 120 }],
+    lists: state.lists,
+    client: { connected: true, ever_ready: true, active: true }, server_time: state.serverTime,
+  })
+  const sendJson = (response, status, payload) => {
+    const body = JSON.stringify(payload)
+    response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' })
+    response.end(body)
+  }
+  const broadcast = (type, payload) => {
+    for (const stream of streams) stream.write(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`)
+  }
+  const readBody = async (request) => {
+    let text = ''
+    for await (const chunk of request) text += chunk
+    return text ? JSON.parse(text) : {}
   }
   const server = createServer(async (request, response) => {
     try {
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
-        response.writeHead(405, { allow: 'GET, HEAD' })
-        response.end()
-        return
-      }
       const requestUrl = new URL(request.url, 'http://127.0.0.1')
-      const resolved = path.resolve(root, `.${decodeURIComponent(requestUrl.pathname)}`)
-      if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-        response.writeHead(403)
-        response.end()
+      const pathname = requestUrl.pathname
+      if (pathname === '/events') {
+        const ticket = requestUrl.searchParams.get('ticket')
+        if (!tickets.delete(ticket)) { sendJson(response, 401, { ok: false, error: 'unauthorized' }); return }
+        response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' })
+        response.flushHeaders()
+        response.write('retry: 1000\n\n')
+        streams.add(response)
+        response.on('close', () => streams.delete(response))
         return
       }
-      let filePath = resolved
-      let info = await stat(filePath).catch(() => null)
-      if (!info) {
-        response.writeHead(404)
-        response.end()
-        return
-      }
-      if (info.isDirectory()) {
-        filePath = path.join(filePath, 'index.html')
-        info = await stat(filePath).catch(() => null)
-        if (!info) {
-          response.writeHead(404)
-          response.end()
+      const isApi = pathname === '/health' || pathname === '/stats' || pathname === '/review' || pathname === '/misses'
+        || pathname === '/chats' || pathname.startsWith('/chats/') || pathname === '/logs' || pathname === '/vt'
+        || pathname === '/events/ticket' || pathname.startsWith('/review/') || pathname.startsWith('/cmd/')
+        || pathname.startsWith('/lists/') || pathname.startsWith('/kb/') || pathname === '/media/send' || pathname === '/misses/clear'
+      if (isApi) {
+        if (request.headers.authorization !== 'Bearer browser-test-token') { sendJson(response, 401, { ok: false, error: 'unauthorized' }); return }
+        if (failure?.path === pathname) {
+          const current = failure
+          if (current.remaining > 1) failure = { ...current, remaining: current.remaining - 1 }
+          else failure = null
+          sendJson(response, current.status, { ok: false, error: 'unit_test_failure' })
+          return
+        }
+        const body = request.method === 'POST' ? await readBody(request) : {}
+        requests.push({ method: request.method, path: pathname, query: Object.fromEntries(requestUrl.searchParams), body })
+        if (heldGets.has(pathname)) {
+          const gate = heldGets.get(pathname)
+          heldGets.delete(pathname)
+          await gate.promise
+          if (gate.status) { sendJson(response, gate.status, { ok: false, error: 'unit_test_failure' }); return }
+        }
+        if (heldMutation && request.method === 'POST' && pathname !== '/events/ticket') {
+          const gate = heldMutation
+          heldMutation = null
+          await gate.promise
+        }
+        if (pathname === '/health') { sendJson(response, 200, { ok: true, service: 'dashboard', uptime_s: 42 }); return }
+        if (pathname === '/stats') { sendJson(response, 200, statsPayload()); return }
+        if (pathname === '/misses') { sendJson(response, 200, { ok: true, rows: state.misses, count: state.misses.length, limit: 10 }); return }
+        if (pathname === '/review') {
+          const cursor = Number(requestUrl.searchParams.get('cursor') || 0)
+          const limit = Math.min(100, Math.max(1, Number(requestUrl.searchParams.get('limit') || 50)))
+          const eligible = state.review.filter((row) => row.id > cursor).sort((left, right) => left.id - right.id)
+          const pending = eligible.slice(0, limit)
+          const hasMore = eligible.length > pending.length
+          sendJson(response, 200, { ok: true, pending, count: state.review.length, next_id: state.review[0]?.id ?? null, limit, next_cursor: hasMore ? pending.at(-1)?.id ?? null : null, has_more: hasMore })
+          return
+        }
+        if (pathname === '/logs') {
+          const fileId = { 'errors.txt': 'errors', 'errors.old.txt': 'errors-old', 'admin.txt': 'admin', 'human_needed.txt': 'human-needed', 'misses.txt': 'misses' }[requestUrl.searchParams.get('file')]
+          sendJson(response, 200, { ok: true, file: requestUrl.searchParams.get('file'), fileId, rows: state.logs[fileId] || [], count: (state.logs[fileId] || []).length })
+          return
+        }
+        if (pathname === '/vt') { sendJson(response, 200, { ok: true, rows: state.vt, count: state.vt.length }); return }
+        if (pathname === '/chats') {
+          sendJson(response, 200, { ok: true, rows: state.chats.map((row) => ({ ...row, messages: [], historyLoaded: false })) })
+          return
+        }
+        if (pathname.startsWith('/chats/')) {
+          const id = decodeURIComponent(pathname.slice(7))
+          const shell = state.chats.find((row) => row.id === id)
+          if (!shell) { sendJson(response, 404, { ok: false, error: 'not_found' }); return }
+          sendJson(response, 200, { ok: true, conversation: { ...shell, messages: state.messages[id], historyLoaded: true } })
+          return
+        }
+        if (pathname === '/events/ticket') {
+          ticketCounter += 1
+          const ticket = `unit-ticket-${ticketCounter}`
+          tickets.add(ticket)
+          sendJson(response, 200, { ok: true, ticket, expires_in: 15 })
+          return
+        }
+        const batch = /^\/review\/(approve|reject)-batch$/.exec(pathname)
+        if (batch) {
+          const results = body.ids.map((id) => {
+            if (partialBatchIds?.has(id)) return { id, ok: false, committed: true, reason: 'committed_delete_failed' }
+            return state.review.some((row) => row.id === id) ? { id, ok: true } : { id, ok: false, reason: 'not_found' }
+          })
+          partialBatchIds = null
+          const changed = results.filter((row) => row.ok).map((row) => row.id)
+          state.review = state.review.filter((row) => !changed.includes(row.id))
+          const committed = results.filter((row) => row.ok || row.committed).length
+          sendJson(response, 200, { ok: true, results, committed, remaining: state.review.length, delete_failed: results.filter((row) => row.committed && !row.ok).map((row) => row.id) })
+          return
+        }
+        const single = /^\/review\/(approve|reject)\/(\d+)$/.exec(pathname)
+        if (single) {
+          const action = single[1]
+          const id = Number(single[2])
+          const exists = state.review.some((row) => row.id === id)
+          if (!exists) { sendJson(response, 404, { ok: false, error: 'not_found' }); return }
+          state.review = state.review.filter((row) => row.id !== id)
+          sendJson(response, 200, action === 'reject'
+            ? { ok: true, rejected_id: id, remaining: state.review.length }
+            : { ok: true, id, committed: true, remaining: state.review.length })
+          return
+        }
+        if (pathname === '/lists/blacklist' || pathname === '/lists/learnblock') {
+          const listName = pathname === '/lists/blacklist' ? 'blacklist' : 'learnBlock'
+          if (body.action === 'remove') state.lists[listName] = state.lists[listName].filter((row) => row !== body.target)
+          else if (!state.lists[listName].includes(body.target)) state.lists[listName].push(body.target)
+        }
+        if (pathname === '/lists/groups') {
+          state.lists.groupWhitelist = state.lists.groupWhitelist.filter((row) => row !== body.id)
+          state.lists.groupBlacklist = state.lists.groupBlacklist.filter((row) => row !== body.id)
+          const targetList = body.action === 'allow' ? state.lists.groupWhitelist : state.lists.groupBlacklist
+          if (!targetList.includes(body.id)) targetList.push(body.id)
+        }
+        if (pathname === '/misses/clear' && body.confirm === 'CLEAR') state.misses = []
+        if (request.method === 'POST') {
+          const command = pathname === '/kb/clean' ? '!clean_knowledge' : pathname === '/cmd/help' ? '!help' : `dashboard ${pathname}`
+          sendJson(response, 200, { ok: true, command, reply: `Live reply for ${command}`, messages: [`Live reply for ${command}`] })
           return
         }
       }
-      const body = await readFile(filePath)
-      response.writeHead(200, {
-        'content-type': CONTENT_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream',
-        'content-length': body.length,
-        'cache-control': 'no-store',
-      })
-      response.end(request.method === 'HEAD' ? undefined : body)
+      if (request.method !== 'GET' && request.method !== 'HEAD') { sendJson(response, 405, { ok: false, error: 'method_not_allowed' }); return }
+      const resolved = path.resolve(root, `.${decodeURIComponent(pathname)}`)
+      if (resolved !== root && !resolved.startsWith(root + path.sep)) { response.writeHead(403); response.end(); return }
+      let filePath = resolved
+      let info = await stat(filePath).catch(() => null)
+      if (info?.isDirectory()) { filePath = path.join(filePath, 'index.html'); info = await stat(filePath).catch(() => null) }
+      if (!info) { response.writeHead(404); response.end(); return }
+      const fileBody = await readFile(filePath)
+      response.writeHead(200, { 'content-type': CONTENT_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream', 'content-length': fileBody.length, 'cache-control': 'no-store' })
+      response.end(request.method === 'HEAD' ? undefined : fileBody)
     } catch (error) {
-      response.writeHead(500)
-      response.end(String(error?.message ?? error))
+      sendJson(response, 500, { ok: false, error: String(error?.message ?? error) })
     }
   })
   return new Promise((resolve, reject) => {
     server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+    server.listen(0, '127.0.0.1', () => resolve({
+      server, port: server.address().port, state, requests, broadcast, streams,
+      failNext: (path, status = 503, count = 1) => { failure = { path, status, remaining: count } },
+      holdNextGet: (path, status = 0) => {
+        const gate = { status }
+        gate.promise = new Promise((resolveGate) => { gate.release = resolveGate })
+        heldGets.set(path, gate)
+        return gate
+      },
+      partialNextReviewBatch: (ids) => { partialBatchIds = new Set(ids) },
+      holdNextMutation: () => {
+        const gate = {}
+        gate.promise = new Promise((resolveGate) => { gate.release = resolveGate })
+        heldMutation = gate
+        return gate
+      },
+    }))
   })
 }
 
@@ -160,7 +341,7 @@ async function runChecks() {
       await run()
       console.log(`ok ${checks} - ${name}`)
     } catch (error) {
-      failures.push({ name, message: error?.message ?? String(error) })
+      failures.push({ name, message: error?.stack || error?.message || String(error) })
       console.log(`not ok ${checks} - ${name}`)
       console.log(`  ${failures.at(-1).message.split('\n').join('\n  ')}`)
     }
@@ -204,7 +385,12 @@ function makePage(browser, origin) {
 }
 
 async function gotoDemoRoute(page, origin, route) {
-  await page.goto(`${origin}/#/${route}`, { waitUntil: 'networkidle0' })
+  await page.goto(`${origin}/#/${route}`, { waitUntil: 'domcontentloaded' })
+  if (await page.$('.login-form')) {
+    await setInputValue(page, '#dashboard-token', 'browser-test-token')
+    await page.click('.login-form button[type="submit"]')
+  }
+  await page.waitForSelector('.app-shell h1', WAIT_OPTIONS)
 }
 
 function visibleWithinViewport(box, viewport) {
@@ -217,7 +403,8 @@ async function setInputValue(page, selector, value) {
   await page.evaluate((inputSelector, nextValue) => {
     const input = document.querySelector(inputSelector)
     if (!input) throw new Error(`input ${inputSelector} not found`)
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    const prototype = input.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(prototype, 'value').set
     setter.call(input, nextValue)
     input.dispatchEvent(new Event('input', { bubbles: true }))
     input.dispatchEvent(new Event('change', { bubbles: true }))
@@ -313,6 +500,36 @@ function announcementText(page) {
 let browser = null
 let page = null
 let origin = null
+let mockApi = null
+
+/* ------------------------------------------------------------------ */
+/* Authentication and live Status                                     */
+/* ------------------------------------------------------------------ */
+
+test('the public app requests a token without rendering private navigation or putting it in the URL', async () => {
+  await page.goto(`${origin}/#/status`, { waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.login-form', WAIT_OPTIONS)
+  assert.equal(await page.$('.app-shell'), null)
+  assert.equal(await page.$eval('h1', (node) => node.textContent), 'Connect to your dashboard')
+  assert.equal(page.url().includes('browser-test-token'), false)
+})
+
+test('invalid auth shows an error and valid auth opens real Status data and survives reload', async () => {
+  await setInputValue(page, '#dashboard-token', 'wrong-token')
+  await page.click('.login-form button[type="submit"]')
+  await page.waitForFunction(() => document.querySelector('#login-error')?.textContent.includes('not accepted'), WAIT_OPTIONS)
+  await setInputValue(page, '#dashboard-token', 'browser-test-token')
+  await page.click('.login-form button[type="submit"]')
+  await page.waitForSelector('.service-rail', WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.operational-grid')?.textContent.includes('20'), WAIT_OPTIONS)
+  const text = await page.$eval('.status-page', (node) => node.textContent)
+  for (const expected of ['WhatsApp', 'Connected', 'Local model', 'Available', '12 entries', 'Daily digest', 'Unanswered unit question', 'Active contexts', 'Owner handoffs']) {
+    assert.equal(text.includes(expected), true, expected)
+  }
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.app-shell .service-rail', WAIT_OPTIONS)
+  assert.equal(page.url().includes('browser-test-token'), false)
+})
 
 /* ------------------------------------------------------------------ */
 /* Test 1-6: <dialog> cancel / escape / confirm lifecycle             */
@@ -330,9 +547,9 @@ test('dangerous preview opens the confirm dialog and locks the page behind it', 
   assert.equal(state.hasContent, true, 'the pending confirmation content should be mounted')
   assert.equal(state.bodyOverflowWasHidden, true, 'body overflow should be hidden while the dialog is open')
   const title = await page.$eval('#demo-confirm-title', (node) => node.textContent)
-  assert.equal(title, 'Preview Clean knowledge?')
+  assert.equal(title, 'Run Clean knowledge?')
   const note = await page.$eval('.demo-confirm-note', (node) => node.textContent)
-  assert.match(note, /Preview only/)
+  assert.match(note, /executes one live mutation/)
 })
 
 test('the method="dialog" Cancel button closes natively, clears pending and restores the page', async () => {
@@ -371,9 +588,11 @@ test('the same dangerous command reopens the dialog after Escape', async () => {
   assert.equal(state.hasContent, true, 'the reopened dialog must render its content again')
 })
 
-test('Confirm still previews the command and closes the dialog cleanly', async () => {
+test('Confirm executes the command once and closes the dialog cleanly', async () => {
   const confirm = await page.$('.demo-confirm-actions button.button--danger')
   assert.ok(confirm, 'the danger-tone Confirm button should exist')
+  assert.equal(await confirm.evaluate((node) => node.disabled), true)
+  await setInputValue(page, '#confirm-phrase', 'CLEAN')
   await confirm.click()
   await page.waitForFunction(() => !document.querySelector('.demo-confirm-content'), WAIT_OPTIONS)
   const state = await dialogState(page)
@@ -384,7 +603,8 @@ test('Confirm still previews the command and closes the dialog cleanly', async (
   const preview = await page.$eval('.demo-result code', (node) => node.textContent)
   assert.equal(preview, '!clean_knowledge')
   const announcement = await announcementText(page)
-  assert.match(announcement ?? '', /Demo preview \d+ created for Clean knowledge\. No command ran and the bot is unchanged\./)
+  assert.match(announcement ?? '', /Clean knowledge reply received\. The server response is shown\./)
+  assert.equal(mockApi.requests.filter((row) => row.path === '/kb/clean' && row.body.confirm === 'CLEAN').length, 1)
 })
 
 /* ------------------------------------------------------------------ */
@@ -593,16 +813,6 @@ test('disabled buttons keep disabled colours and suppress hover/icon motion', as
   assert.deepEqual(await readState(), before, 'reduced-motion hover styling leaked into the disabled button')
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }])
 
-  await gotoDemoRoute(page, origin, 'console')
-  await page.select('.preview-state-field select', 'loading')
-  await page.waitForSelector('.tail-actions .button:disabled .icon', WAIT_OPTIONS)
-  await page.hover('.tail-actions .button:disabled')
-  const icon = await page.$eval('.tail-actions .button:disabled .icon', (node) => ({
-    transform: getComputedStyle(node).transform,
-    duration: getComputedStyle(node).transitionDuration,
-  }))
-  assert.equal(icon.transform, 'none', 'disabled control icon moved on hover')
-  assert.equal(icon.duration, '0s', 'disabled control icon kept an enabled transition')
 })
 
 test('subpages render the faded route field without interactive route nodes', async () => {
@@ -630,14 +840,14 @@ test('route-node selection exposes only connected routes to assistive technology
   await page.click('#route-node-model')
   await page.waitForFunction(() => {
     const list = document.querySelector('.route-node-layer ul')
-    return list?.getAttribute('aria-label') === 'Local model sample message routes'
-      && list.querySelectorAll('li').length === 2
+    return list?.getAttribute('aria-label') === 'Local model message routes'
+    && list.querySelectorAll('li').length === 2
   }, WAIT_OPTIONS)
   const selected = await page.$eval('.route-node-layer ul', (list) => ({
     label: list.getAttribute('aria-label'),
     routes: Array.from(list.querySelectorAll('li')).map((item) => item.textContent),
   }))
-  assert.equal(selected.label, 'Local model sample message routes')
+  assert.equal(selected.label, 'Local model message routes')
   assert.deepEqual(selected.routes, ['Bot to local model', 'Local model to review queue'])
 })
 
@@ -769,7 +979,7 @@ test('200-percent-equivalent reflow and real 2x page scaling stay usable', async
 /* Focused text-link and dialog scroll regressions                    */
 /* ------------------------------------------------------------------ */
 
-test("Review's Restore six samples button has a visible underline", async () => {
+test("Review's Refresh first page button has a visible underline", async () => {
   await page.setViewport(DESKTOP_VIEWPORT)
   await gotoDemoRoute(page, origin, 'review')
   const link = await page.$eval('.review-result button.text-link', (node) => {
@@ -788,7 +998,7 @@ test("Review's Restore six samples button has a visible underline", async () => 
       height: rect.height,
     }
   })
-  assert.equal(link.label, 'Restore six samples')
+  assert.equal(link.label, 'Refresh first page')
   assert.notEqual(link.display, 'none')
   assert.equal(link.visibility, 'visible')
   assert.equal(link.width > 0 && link.height > 0, true, 'the Restore control must be rendered in the layout')
@@ -852,12 +1062,406 @@ test('wheel input over the dialog backdrop stays locked and scrolling resumes af
 })
 
 /* ------------------------------------------------------------------ */
+/* Live API, SSE, races, pagination and every Admin mutation          */
+/* ------------------------------------------------------------------ */
+
+test('Console renders VT filters and pause/resume refetches held log arrivals', async () => {
+  await page.setViewport(DESKTOP_VIEWPORT)
+  await gotoDemoRoute(page, origin, 'console')
+  await page.waitForSelector('.log-list .log-row', WAIT_OPTIONS)
+  await page.select('#vt-verdict', 'malicious')
+  await page.waitForFunction(() => document.querySelectorAll('.vt-table tbody tr').length === 1
+    && document.querySelector('.verdict--malicious')?.textContent === 'Malicious', WAIT_OPTIONS)
+  await page.select('#vt-verdict', 'all')
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await page.click('.tail-actions button:first-child')
+  const held = { id: 'stable-log-held', fileId: 'errors', time: '2026-12-07T11:00:00Z', level: 'WARN', message: 'Held stable log arrival' }
+  mockApi.state.logs.errors.unshift(held)
+  mockApi.broadcast('log:errors', held)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(await page.$eval('.log-panel', (node) => node.textContent.includes('Held stable log arrival')), false)
+  assert.match(await page.$eval('.tail-status', (node) => node.textContent), /new data waiting/)
+  await page.click('.tail-actions button:first-child')
+  await page.waitForFunction(() => !document.querySelector('.tail-status')?.textContent.includes('new data waiting'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.log-panel')?.textContent.includes('Held stable log arrival'), WAIT_OPTIONS)
+  const live = { id: 'stable-log-live', fileId: 'errors', time: '2026-12-07T11:01:00Z', level: 'INFO', message: 'Unpaused stable live arrival' }
+  mockApi.broadcast('log:errors', live)
+  await page.waitForFunction(() => document.querySelector('.log-panel')?.textContent.includes('Unpaused stable live arrival'), WAIT_OPTIONS)
+})
+
+test('log and VT snapshots retain stable SSE rows injected while GETs are in flight', async () => {
+  await gotoDemoRoute(page, origin, 'console')
+  await page.waitForSelector('.log-list', WAIT_OPTIONS)
+  const logGate = mockApi.holdNextGet('/logs')
+  const vtGate = mockApi.holdNextGet('/vt')
+  await page.click('.tail-actions button:nth-child(2)')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  const log = { id: 'offset-log-in-flight', fileId: 'errors', time: '2026-12-07T11:02:00Z', level: 'ERROR', message: 'In-flight log survives older snapshot' }
+  const vt = { id: 'offset-vt-in-flight', ts: '2026-12-07T11:02:00Z', from: '12…99', name: 'Race sender', chat: 'dm', chatName: 'Race chat', url: 'https://race.invalid', verdict: 'not_checked' }
+  mockApi.broadcast('log:errors', log)
+  mockApi.broadcast('vt', vt)
+  await page.waitForFunction(() => document.querySelector('.log-panel')?.textContent.includes('In-flight log survives older snapshot'), WAIT_OPTIONS)
+  logGate.release(); vtGate.release()
+  await page.waitForFunction(() => document.querySelector('.log-panel')?.textContent.includes('In-flight log survives older snapshot')
+    && document.querySelector('.vt-panel')?.textContent.includes('https://race.invalid'), WAIT_OPTIONS)
+})
+
+test('log clear and VT rotation replace old rows while VT live order stays malicious-first', async () => {
+  await gotoDemoRoute(page, origin, 'console')
+  await page.waitForSelector('.log-list', WAIT_OPTIONS)
+  mockApi.state.logs.errors = []
+  mockApi.state.vt = []
+  await page.click('.tail-actions button:nth-child(2)')
+  await page.waitForFunction(() => document.querySelector('.log-panel')?.textContent.includes('No lines in this file')
+    && document.querySelector('.vt-panel')?.textContent.includes('No link verdicts match'), WAIT_OPTIONS)
+  const malicious = { id: 'vt-malicious-order', ts: '2026-12-07T10:00:00Z', from: '12…91', name: 'Bad', chat: 'group', chatName: 'Group', url: 'https://malicious.invalid/first', verdict: 'malicious' }
+  mockApi.broadcast('vt', malicious)
+  await page.waitForFunction(() => document.querySelector('.vt-table tbody tr')?.textContent.includes('vt-malicious-order') || document.querySelector('.vt-table')?.textContent.includes('malicious.invalid/first'), WAIT_OPTIONS)
+  mockApi.broadcast('vt', { id: 'vt-safe-newer', ts: '2026-12-07T12:00:00Z', from: '12…90', name: 'Safe', chat: 'dm', chatName: 'DM', url: 'https://safe.invalid/newer', verdict: 'safe' })
+  await page.waitForFunction(() => document.querySelector('.vt-table')?.textContent.includes('safe.invalid/newer'), WAIT_OPTIONS)
+  const firstRowId = await page.$eval('.vt-table tbody tr', (node) => node.querySelector('code').textContent)
+  assert.equal(firstRowId, 'https://malicious.invalid/first')
+})
+
+test('Messages renders all directions and resume refetches paused live history', async () => {
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.waitForFunction(() => document.querySelectorAll('.message-item').length >= 3, WAIT_OPTIONS)
+  const directions = await page.$$eval('.message-direction', (nodes) => nodes.map((node) => node.textContent).sort())
+  assert.deepEqual(directions, ['Bot', 'Them', 'You'])
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await page.click('.incoming-actions button:first-child')
+  const message = { id: 'stable-message-held', direction: 'them', time: '2026-12-07T11:03:00Z', body: 'Held message survives resume', media: null, replyTo: null }
+  mockApi.state.messages['chat-dm'].push(message)
+  Object.assign(mockApi.state.chats[0], { preview: message.body, time: message.time, timestamp: 99, messageCount: 4 })
+  mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: message.body, timestamp: 99, message })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(await page.$eval('.messages-page', (node) => node.textContent.includes('Held message survives resume')), false)
+  assert.match(await page.$eval('.incoming-status', (node) => node.textContent), /new data waiting/)
+  await page.click('.incoming-actions button:first-child')
+  await page.waitForFunction(() => !document.querySelector('.incoming-status')?.textContent.includes('new data waiting'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Held message survives resume'), WAIT_OPTIONS)
+  const live = { id: 'stable-message-live', direction: 'bot', time: '2026-12-07T11:04:00Z', body: 'Live bot arrival', media: null, replyTo: null }
+  mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: live.body, timestamp: 100, message: live })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Live bot arrival'), WAIT_OPTIONS)
+})
+
+test('history snapshots retain stable chat arrivals injected while GET history is in flight', async () => {
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.waitForSelector('.message-history', WAIT_OPTIONS)
+  const gate = mockApi.holdNextGet('/chats/chat-dm')
+  await page.click('.incoming-actions button:nth-child(2)')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  const message = { id: 'offset-message-in-flight', direction: 'you', time: '2026-12-07T11:05:00Z', body: 'In-flight chat survives older history', media: null, replyTo: null }
+  mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: message.body, timestamp: 101, message })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('In-flight chat survives older history'), WAIT_OPTIONS)
+  gate.release()
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('In-flight chat survives older history'), WAIT_OPTIONS)
+})
+
+test('history clear uses the empty server snapshot instead of resurrecting loaded messages', async () => {
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.waitForSelector('.message-history', WAIT_OPTIONS)
+  mockApi.state.messages['chat-dm'] = []
+  mockApi.state.chats.find((row) => row.id === 'chat-dm').messageCount = 0
+  await page.click('.incoming-actions button:nth-child(2)')
+  await page.waitForFunction(() => document.querySelector('.message-detail')?.textContent.includes('No retained messages'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.message-detail', (node) => node.textContent.includes('Hours question')), false)
+})
+
+test('more than 100 live chats are uniquely capped while the selected thread survives eviction', async () => {
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.waitForSelector('.message-detail', WAIT_OPTIONS)
+  for (let index = 0; index < 105; index += 1) {
+    const id = `scale-chat-${index}`
+    mockApi.broadcast('chat', {
+      id, conversationId: id, kind: index % 2 ? 'group' : 'dm', name: `Scale chat ${index}`, preview: 'Scale arrival', timestamp: 1000 + index,
+      message: { id: `scale-message-${index}`, direction: 'them', time: `2026-12-07T12:${String(index % 60).padStart(2, '0')}:00Z`, body: `Scale message ${index}`, media: null, replyTo: null },
+    })
+  }
+  await page.waitForFunction(() => document.querySelectorAll('.conversation-list [data-conversation-id]').length === 100, WAIT_OPTIONS)
+  assert.equal(await page.$('[data-conversation-id="chat-dm"]') !== null, true)
+  assert.match(await page.$eval('.message-detail-header h2', (node) => node.textContent), /DM · Unit contact/)
+  const ids = await page.$$eval('.conversation-list [data-conversation-id]', (nodes) => nodes.map((node) => node.dataset.conversationId))
+  assert.equal(new Set(ids).size, 100)
+})
+
+test('Review executes confirmed batches, reports IDs and refreshes on review SSE', async () => {
+  await gotoDemoRoute(page, origin, 'review')
+  await page.waitForSelector('.review-entry', WAIT_OPTIONS)
+  const boxes = await page.$$('.review-entry .review-select input')
+  await boxes[0].click(); await boxes[1].click()
+  await page.click('.review-batch-actions .button--primary')
+  await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+  await page.click('.demo-confirm-actions .button--primary')
+  await page.waitForFunction(() => document.querySelector('.review-result')?.textContent.includes('#101 approved')
+    && document.querySelector('.review-result')?.textContent.includes('#102 approved'), WAIT_OPTIONS)
+  assert.equal(mockApi.state.review.some((row) => row.id === 101 || row.id === 102), false)
+  const added = { id: 104, question: 'SSE added review question', answer: 'Full SSE answer', context: 'SSE context', source: 'Unit learning', createdAt: '2026-12-07T11:06:00Z', timestamp: 4 }
+  mockApi.state.review.push(added)
+  mockApi.broadcast('review', { action: 'add', id: 104 })
+  await page.waitForFunction(() => document.querySelector('.review-list')?.textContent.includes('SSE added review question'), WAIT_OPTIONS)
+})
+
+test('Review cursor pagination loads the next page without clearing cross-page selection', async () => {
+  mockApi.state.review = Array.from({ length: 105 }, (_, index) => ({
+    id: 201 + index, question: `Paged question ${201 + index}`, answer: `Paged answer ${201 + index}`,
+    context: 'Pagination context', source: 'Unit learning', createdAt: '2026-12-07T11:07:00Z', timestamp: index,
+  }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('105 pending · 100 loaded'), WAIT_OPTIONS)
+  await page.click('.review-entry .review-select input')
+  await page.click('.review-pagination button')
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('105 pending · 105 loaded'), WAIT_OPTIONS)
+  assert.match(await page.$eval('.review-batchbar', (node) => node.textContent), /1 selected across loaded pages/)
+  assert.equal(await page.$eval('.review-entry .review-select input', (node) => node.checked), true)
+})
+
+test('Review single actions and partial commits are loud and block immediate reapproval', async () => {
+  mockApi.state.review = [501, 502, 503].map((id) => ({ id, question: `Question ${id}`, answer: `Answer ${id}`, context: 'Partial context', source: 'Unit learning', createdAt: '2026-12-07T12:00:00Z' }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.review-entry', WAIT_OPTIONS)
+  await page.click('.review-entry [data-review-action="approve"]')
+  await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+  await page.click('.demo-confirm-actions .button--primary')
+  await page.waitForFunction(() => document.querySelector('.review-result')?.textContent.includes('#501 approved'), WAIT_OPTIONS)
+  assert.equal(mockApi.requests.some((row) => row.path === '/review/approve/501'), true)
+
+  const boxes = await page.$$('.review-entry .review-select input')
+  await boxes[0].click(); await boxes[1].click()
+  mockApi.partialNextReviewBatch([503])
+  await page.click('.review-batch-actions .button--primary')
+  await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+  await page.click('.demo-confirm-actions .button--primary')
+  await page.waitForFunction(() => document.querySelector('.review-result[role="alert"]')?.textContent.includes('PARTIAL COMMIT')
+    && document.querySelector('.review-result')?.textContent.includes('2 committed'), WAIT_OPTIONS)
+  const partialRow = await page.$('.review-entry.is-partial-commit')
+  assert.ok(partialRow, 'the leftover partial queue row must be visibly marked')
+  assert.equal(await partialRow.$('[data-review-action="approve"]'), null)
+  assert.equal(await partialRow.$eval('.review-select input', (node) => node.disabled), true)
+  assert.match(await partialRow.evaluate((node) => node.textContent), /Reapproval is blocked for this session/)
+
+  await partialRow.$eval('[data-review-action="reject"]', (node) => node.click())
+  await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+  await page.click('.demo-confirm-actions .button--danger')
+  await page.waitForFunction(() => document.querySelector('.review-result')?.textContent.includes('#503 rejected'), WAIT_OPTIONS)
+  assert.equal(mockApi.requests.some((row) => row.path === '/review/reject/503'), true)
+})
+
+test('Admin disables a mutation while pending and executes every one of the 32 forms once', async () => {
+  await gotoDemoRoute(page, origin, 'admin')
+  const gate = mockApi.holdNextMutation()
+  await expandAdminRow(page, 'help')
+  await clickAdminPreview(page, 'help')
+  await page.waitForFunction(() => document.querySelector('.admin-busy')?.textContent.includes('Executing'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('#admin-command-help-title', (node) => node.closest('.admin-command-row').querySelector('button[type="submit"]').disabled), true)
+  gate.release()
+  await page.waitForFunction(() => document.querySelector('.admin-result strong')?.textContent === 'Command help server reply', WAIT_OPTIONS)
+
+  const baseline = mockApi.requests.filter((row) => row.method === 'POST' && row.path !== '/events/ticket').length
+  const fixture = { question: 'Existing question', answer: 'Corrected answer', target: '12345@c.us', group: '12345@g.us', scope: 'global', seconds: '0', start: '23:00', end: '07:00', count: '5', path: 'H:/synthetic.pdf', caption: '' }
+  for (const group of ADMIN_GROUPS) {
+    await selectAdminGroup(page, group.label)
+    for (const command of group.commands) {
+      const values = Object.fromEntries(command.fields.map((field) => [field.key, fixture[field.key] ?? '']))
+      await expandAdminRow(page, command.id)
+      for (const field of command.fields) await setInputValue(page, `#admin-${command.id}-${field.key}`, values[field.key])
+      await clickAdminPreview(page, command.id)
+      if (command.dangerous) {
+        await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+        if (command.confirmationPhrase) await setInputValue(page, '#confirm-phrase', command.confirmationPhrase)
+        await page.click('.demo-confirm-actions .button--danger')
+      }
+      await page.waitForFunction((name) => document.querySelector('.admin-result strong')?.textContent === `${name} server reply`, WAIT_OPTIONS, command.name)
+      const expected = buildAdminRequest(command, { ...values, confirm: command.confirmationPhrase || '' })
+      const actual = mockApi.requests.filter((row) => row.method === 'POST' && row.path !== '/events/ticket').at(-1)
+      assert.equal(actual.path, expected.path, command.id)
+      assert.deepEqual(actual.body, expected.body, command.id)
+    }
+  }
+  const after = mockApi.requests.filter((row) => row.method === 'POST' && row.path !== '/events/ticket').length
+  assert.equal(after - baseline, 32)
+})
+
+test('misses-clear stays disabled until the exact CLEAR phrase is typed', async () => {
+  await gotoDemoRoute(page, origin, 'admin')
+  await selectAdminGroup(page, 'Records and media')
+  await expandAdminRow(page, 'misses-clear')
+  const before = mockApi.requests.filter((row) => row.path === '/misses/clear').length
+  await clickAdminPreview(page, 'misses-clear')
+  await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+  assert.equal(await page.$eval('.demo-confirm-actions .button--danger', (node) => node.disabled), true)
+  await setInputValue(page, '#confirm-phrase', 'CLEAN')
+  assert.equal(await page.$eval('.demo-confirm-actions .button--danger', (node) => node.disabled), true)
+  assert.equal(mockApi.requests.filter((row) => row.path === '/misses/clear').length, before)
+  await setInputValue(page, '#confirm-phrase', 'CLEAR')
+  await page.click('.demo-confirm-actions .button--danger')
+  await page.waitForFunction(() => document.querySelector('.admin-result strong')?.textContent === 'Clear missed questions server reply', WAIT_OPTIONS)
+  const sent = mockApi.requests.filter((row) => row.path === '/misses/clear').at(-1)
+  assert.equal(sent.body.confirm, 'CLEAR')
+})
+
+test('SSE reconnect emits resync after open and refetches a record written during the gap', async () => {
+  await gotoDemoRoute(page, origin, 'console')
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  const before = mockApi.requests.filter((row) => row.path === '/events/ticket').length
+  for (const stream of [...mockApi.streams]) stream.end()
+  mockApi.state.logs.errors.unshift({ id: 'offset-during-reconnect-gap', fileId: 'errors', time: '2026-12-07T11:08:00Z', level: 'INFO', message: 'Reconnect gap record refetched after open' })
+  await page.waitForFunction((count) => document.querySelector('.connection-badge strong')?.textContent === 'Live'
+    && document.querySelector('.log-panel')?.textContent.includes('Reconnect gap record refetched after open'), WAIT_OPTIONS, before)
+  assert.equal(mockApi.requests.filter((row) => row.path === '/events/ticket').length > before, true)
+})
+
+test('Status list rows execute removals and Teach-this opens an in-memory train draft', async () => {
+  mockApi.state.lists = { blacklist: ['12345@c.us'], learnBlock: ['23456@c.us'], groupWhitelist: ['34567@g.us'], groupBlacklist: ['45678@g.us'] }
+  mockApi.state.misses = [{ q: 'Unanswered unit question', count: 1 }]
+  await gotoDemoRoute(page, origin, 'status')
+  await page.waitForFunction(() => document.querySelector('.access-lists-panel')?.textContent.includes('12345@c.us'), WAIT_OPTIONS)
+  const actions = [
+    ['Blacklisted users', '/lists/blacklist', '12345@c.us', 'remove'],
+    ['Learn-blocked users', '/lists/learnblock', '23456@c.us', 'remove'],
+    ['Allowed groups', '/lists/groups', '34567@g.us', 'block'],
+    ['Blocked groups', '/lists/groups', '45678@g.us', 'allow'],
+  ]
+  for (const [label, path, target, action] of actions) {
+    await page.click(`[aria-label="${label}"] button`)
+    await page.waitForFunction(({ path: expectedPath, target: expectedTarget, action: expectedAction, label: sectionLabel }) => {
+      const section = document.querySelector(`[aria-label="${sectionLabel}"]`)
+      return section && !section.textContent.includes(expectedTarget)
+    }, WAIT_OPTIONS, { path, target, action, label })
+    const request = mockApi.requests.filter((row) => row.path === path).at(-1)
+    assert.equal(request.body.action, action)
+    assert.equal(request.body.target || request.body.id, target)
+  }
+  await page.click('.teach-miss')
+  await page.waitForSelector('#admin-train-question', WAIT_OPTIONS)
+  assert.equal(await page.$eval('#admin-train-question', (node) => node.value), 'Unanswered unit question')
+  assert.equal(await page.$eval('#admin-train-answer', (node) => node.value), '')
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'admin-train-answer')
+  assert.equal(page.url().includes('Unanswered unit question'), false)
+  assert.equal(await page.evaluate(() => window.location.hash), '#/admin')
+})
+
+test('Status coalesces stats ticks during a deferred old response into one trailing refresh', async () => {
+  await gotoDemoRoute(page, origin, 'status')
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const before = mockApi.requests.filter((row) => row.path === '/stats').length
+  const gate = mockApi.holdNextGet('/stats')
+  await page.click('.status-operations-header button')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  mockApi.state.knowledgeEntries = 99
+  mockApi.state.serverTime = '2026-12-07T12:30:00Z'
+  mockApi.broadcast('stats_tick', { ts: Date.now() })
+  mockApi.broadcast('stats_tick', { ts: Date.now() + 1 })
+  gate.release()
+  await page.waitForFunction(() => document.querySelector('.status-page')?.textContent.includes('99 entries'), WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(mockApi.requests.filter((row) => row.path === '/stats').length - before, 2)
+})
+
+test('compact logout retains visible icon content at the label-hiding breakpoint', async () => {
+  await page.setViewport({ width: 800, height: 700 })
+  await gotoDemoRoute(page, origin, 'status')
+  const logout = await page.$eval('.logout-button', (node) => {
+    const icon = node.querySelector('.icon')
+    const rect = icon.getBoundingClientRect()
+    return { label: node.getAttribute('aria-label'), width: rect.width, height: rect.height, display: getComputedStyle(icon).display }
+  })
+  assert.match(logout.label, /Log out/)
+  assert.equal(logout.width > 0 && logout.height > 0, true)
+  assert.notEqual(logout.display, 'none')
+  await page.setViewport(DESKTOP_VIEWPORT)
+})
+
+test('a stale 401 cannot log out a same-token reauthenticated session', async () => {
+  await gotoDemoRoute(page, origin, 'status')
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const gate = mockApi.holdNextGet('/stats', 401)
+  await page.click('.status-operations-header button')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await page.click('.logout-button')
+  await page.waitForSelector('.login-form', WAIT_OPTIONS)
+  await setInputValue(page, '#dashboard-token', 'browser-test-token')
+  await page.click('.login-form button[type="submit"]')
+  await page.waitForSelector('.app-shell', WAIT_OPTIONS)
+  gate.release()
+  await new Promise((resolve) => setTimeout(resolve, 350))
+  assert.equal(await page.$('.app-shell') !== null, true)
+  assert.equal(await page.$('.login-form'), null)
+})
+
+test('Status exposes a real error and retry, and unknown hashes retain the fallback', async () => {
+  mockApi.failNext('/stats', 503, 2)
+  await gotoDemoRoute(page, origin, 'status')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.data-state--error')?.textContent.includes('Status unavailable'), WAIT_OPTIONS)
+  await page.click('.data-state--error button')
+  await page.waitForSelector('.operational-grid', WAIT_OPTIONS)
+  await gotoDemoRoute(page, origin, 'does-not-exist')
+  await page.waitForFunction(() => document.querySelector('h1')?.textContent.includes('not found'), WAIT_OPTIONS)
+})
+
+test('401 clears the authenticated session and Log out returns to the token form', async () => {
+  await gotoDemoRoute(page, origin, 'status')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.app-shell .status-operations-header', WAIT_OPTIONS)
+  mockApi.failNext('/stats', 401)
+  // Login and logout replace the clicked subtree. Query and click in one DOM
+  // turn so Puppeteer never holds an element handle across that replacement.
+  await page.evaluate(() => document.querySelector('.status-operations-header button').click())
+  await page.waitForSelector('.login-form', WAIT_OPTIONS)
+  await setInputValue(page, '#dashboard-token', 'browser-test-token')
+  await page.evaluate(() => document.querySelector('.login-form button[type="submit"]').click())
+  await page.waitForSelector('.app-shell', WAIT_OPTIONS)
+  // Login also validates the newly stored token once. Wait for the stable
+  // live session instead of clicking during that brief connecting render.
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await page.evaluate(() => document.querySelector('.logout-button').click())
+  await page.waitForSelector('.login-form', WAIT_OPTIONS)
+  assert.equal(await page.$('.app-shell'), null)
+})
+
+test('logout warns when the saved token cannot be cleared from browser storage', async () => {
+  await gotoDemoRoute(page, origin, 'status')
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await page.evaluate(() => {
+    window.__logoutOriginalRemove = Storage.prototype.removeItem
+    window.__logoutOriginalSet = Storage.prototype.setItem
+    Storage.prototype.removeItem = function (key) {
+      if (key === 'brainige.dashboard.sessionToken') throw new Error('synthetic remove failure')
+      return window.__logoutOriginalRemove.call(this, key)
+    }
+    Storage.prototype.setItem = function (key, value) {
+      if (key === 'brainige.dashboard.sessionToken') throw new Error('synthetic write failure')
+      return window.__logoutOriginalSet.call(this, key, value)
+    }
+  })
+  try {
+    await page.evaluate(() => document.querySelector('.logout-button').click())
+    await page.waitForSelector('#login-error', WAIT_OPTIONS)
+    const warning = await page.$eval('#login-error', (node) => node.textContent)
+    assert.match(warning, /Close this tab/)
+    assert.equal(await page.$('.app-shell'), null)
+  } finally {
+    await page.evaluate(() => {
+      Storage.prototype.removeItem = window.__logoutOriginalRemove
+      Storage.prototype.setItem = window.__logoutOriginalSet
+      window.sessionStorage.removeItem('brainige.dashboard.sessionToken')
+    })
+  }
+})
+
+/* ------------------------------------------------------------------ */
 /* Clean runtime                                                      */
 /* ------------------------------------------------------------------ */
 
-test('the demo pages run without uncaught errors or console errors', async () => {
+test('the live pages run without uncaught errors or unexpected console errors', async () => {
   assert.deepEqual(pageErrors, [], `uncaught page errors: ${pageErrors.join(' | ')}`)
-  assert.deepEqual(consoleErrors, [], `console errors: ${consoleErrors.join(' | ')}`)
+  const unexpected = consoleErrors.filter((message) => !/Failed to load resource: the server responded with a status of (401|503)/.test(message))
+  assert.deepEqual(unexpected, [], `console errors: ${unexpected.join(' | ')}`)
 })
 
 /* ------------------------------------------------------------------ */
@@ -869,7 +1473,8 @@ async function main() {
   if (!executablePath) {
     throw new Error('No Chrome/Chromium executable found for puppeteer. Set PUPPETEER_EXECUTABLE_PATH or install Chrome.')
   }
-  const { server, port } = await startStaticServer(distDir)
+  mockApi = await startStaticServer(distDir)
+  const { server, port } = mockApi
   origin = `http://127.0.0.1:${port}`
   try {
     // Keep launch inside the guarded region so a rejected launch cannot leave
@@ -884,6 +1489,7 @@ async function main() {
     await runChecks()
   } finally {
     await browser?.close().catch(() => {})
+    for (const stream of mockApi?.streams || []) stream.end()
     await new Promise((resolve) => server.close(() => resolve()))
   }
 }

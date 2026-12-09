@@ -19,7 +19,7 @@ export default function LogFileTabs({ selectedId, onSelect }) {
   }
 
   return (
-    <div className="log-file-tabs" role="tablist" aria-label="Synthetic log files">
+    <div className="log-file-tabs" role="tablist" aria-label="Operational log files">
       {LOG_FILES.map((file, index) => {
         const selected = file.id === selectedId
         return (

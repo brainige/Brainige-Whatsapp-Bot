@@ -144,7 +144,7 @@ export function filterConversations(conversations, { kind = 'all', query = '' } 
   return (Array.isArray(conversations) ? conversations : []).filter((conversation) => {
     if (kind !== 'all' && conversation.kind !== kind) return false
     if (!needle) return true
-    const history = conversation.messages.map((message) => `${message.body} ${message.media || ''}`).join(' ')
+    const history = (conversation.messages || []).map((message) => `${message.body} ${message.media || ''}`).join(' ')
     return `${conversation.name} ${conversation.preview} ${history}`.toLowerCase().includes(needle)
   })
 }
@@ -197,16 +197,33 @@ function containsWhitespace(value) {
 
 export function validateAdminCommand(command, values = {}) {
   const errors = {}
-  if (!command) return { command: 'Choose a valid sample command.' }
+  if (!command) return { command: 'Choose a valid command.' }
   for (const field of command.fields || []) {
-    const value = cleanCommandValue(values[field.key] ?? field.defaultValue)
+    const raw = String(values[field.key] ?? field.defaultValue ?? '')
+    const value = cleanCommandValue(raw)
     if (field.required && !value) {
       errors[field.key] = `${field.label} is required.`
       continue
     }
     if (!value) continue
+    if (/[\r\n]/.test(raw)) {
+      errors[field.key] = `${field.label} must be a single line.`
+      continue
+    }
     if (field.singleToken && containsWhitespace(value)) {
       errors[field.key] = `${field.label} must be one token without spaces.`
+      continue
+    }
+    if (field.jid === 'group' && !/^[A-Za-z0-9._-]+@g\.us$/.test(value)) {
+      errors[field.key] = `${field.label} must be an explicit JID ending in @g.us.`
+      continue
+    }
+    if (field.jid === 'chat' && !/^[A-Za-z0-9._-]+@(c|g)\.us$/.test(value)) {
+      errors[field.key] = `${field.label} must be an explicit JID ending in @c.us or @g.us.`
+      continue
+    }
+    if (field.pauseTarget && value !== 'global' && !/^[A-Za-z0-9._-]+@(c|g)\.us$/.test(value)) {
+      errors[field.key] = `${field.label} must be global or a JID ending in @c.us or @g.us.`
       continue
     }
     if (field.forbidPipe && value.includes('|')) {

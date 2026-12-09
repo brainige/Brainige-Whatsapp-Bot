@@ -15,8 +15,9 @@ const db = require("./src/db")
 const { initEmbedder } = require("./src/embeddings")
 const {
     buildKnowledgeDB, computeAllMissingEmbeddings, knowledgeJsonChanged,
-    learn, commitKnowledge, refreshKnowledgeCache, refreshKnowledgeCacheEmbeddings,
+    learn, commitKnowledge, commitKnowledgeResult, refreshKnowledgeCache, refreshKnowledgeCacheEmbeddings,
     isGarbage, isFiller, hasMinimumMeaningfulContent, saveKnowledgeJSON,
+    knowledgeBytes, restoreKnowledgeBytes, serializeKnowledgeJSON,
     init: initKnowledge, drainStartupNotices
 } = require("./src/knowledge")
 const {
@@ -29,7 +30,7 @@ const { startDigestTimer, buildDigestText } = require("./src/digest")
 const { pingLLMStudio, startLLMWatchdog } = require("./src/llm")
 const { notifyAdmin, notifyAdminBatched, flushPending: flushPendingNotices, startNotifyBatchTimer } = require("./src/notify")
 const sendGuard = require("./src/sendGuard")
-const { logError } = require("./src/logging")
+const { logError, logAdminActivity, setDashboardSecretProvider } = require("./src/logging")
 const dashboardModule = require("./src/dashboard")
 const { onMessage } = require("./src/handler")
 const admin = require("./src/admin")
@@ -43,10 +44,26 @@ const reconnect = require("./src/reconnect")
    (fail-closed, loudly logged), and its stop() runs before the
    databases close. getToken/getPort are injected so the auth path
    stays fully testable offline (test/dashboard_test.js). */
+setDashboardSecretProvider(() => DASHBOARD_TOKEN)
 const dashboard = dashboardModule.init({
     getToken: () => DASHBOARD_TOKEN,
     getPort: () => DASHBOARD_PORT,
-    logError
+    logError,
+    deps: {
+        paths: PATHS,
+        state,
+        collectStats: admin.collectStats,
+        collectContexts: admin.collectContexts,
+        collectHandoffs: admin.collectHandoffs,
+        executeDashboardCommand: admin.executeDashboardCommand,
+        approveRowById: admin.approveRowById,
+        rejectRowById: admin.rejectRowById,
+        reviewDelete: db.reviewDelete,
+        reviewQueueCount: db.reviewQueueCount,
+        buildDigestText,
+        topMisses: require("./src/misses").topMisses,
+        logAdminActivity
+    }
 })
 
 initKnowledge({ notifyAdmin, notifyAdminBatched })
@@ -57,9 +74,9 @@ admin.init({
     reviewNext: db.reviewNext,
     reviewQueueCount: db.reviewQueueCount,
     reviewDelete: db.reviewDelete,
-    learn, commitKnowledge,
+    learn, commitKnowledge, commitKnowledgeResult,
     buildDigestText,
-    saveKnowledgeJSON,
+    saveKnowledgeJSON, knowledgeBytes, restoreKnowledgeBytes, serializeKnowledgeJSON,
     refreshKnowledgeCache, refreshKnowledgeCacheEmbeddings,
     isGarbage, isFiller, hasMinimumMeaningfulContent
 })

@@ -31,10 +31,10 @@ You run the bot on your own machine, so customer data stays local. It controls W
 The bot includes the following features:
 
 - **Hybrid search:** Combines word overlap with `all-MiniLM-L6-v2` embeddings to match questions without shared keywords
-- **Multilingual replies:** Answers in English, Bengali, and Hindi, including greetings and unknown-answer fallbacks
+- **Multilingual replies:** Answers in English, Bengali, or Hindi, including greetings and unknown-answer fallbacks
 - **Local LLM fallback:** Uses any LM Studio model when no stored answer matches, with Qwen3-1.7B as the default and a three-sentence cap
 - **Human review queue:** Requires owner approval before an LLM-generated pair enters the knowledge base
-- **Human-needed detection:** Uses keyword, context, and semantic checks for complaints, pricing disputes, and urgent requests
+- **Human-needed detection:** Uses all three detection layers for complaints, pricing disputes, or urgent requests
 - **Link safety:** Checks VirusTotal, records local verdicts, and alerts the owner about malicious links without notifying customers
 - **Send pacing:** Adds 3 to 6 second gaps, queues replies above roughly 25 per hour, and suppresses duplicates
 - **Name-triggered pause:** Pauses auto-replies when a customer addresses the owner by name
@@ -56,7 +56,7 @@ The review queue, miss log, and owner handoff reduce the risk of a small model g
 | Storage | `better-sqlite3`, JSON files |
 | Knowledge search | `@xenova/transformers`, `all-MiniLM-L6-v2` |
 | Local AI | LM Studio, Qwen3-1.7B by default |
-| Dashboard | React, Vite, Lenis, and local fonts; demo in development |
+| Dashboard | React and Vite with Lenis scrolling and bundled local fonts; live data over local HTTP and SSE |
 
 ## Requirements
 
@@ -155,7 +155,7 @@ Send these commands from the admin number in any chat:
 | `!review N` / `!approve 1-3` / `!reject 1-3` | Review and act on a numbered batch of queued pairs |
 | `!misses [N]` | List unanswered questions, most frequent first |
 | `!sendmedia <jid> <path> [caption]` | Send a file to a chat. Reply to a customer's message with `!sendmedia <path> [caption]` to send it there |
-| `!backup` | Snapshot the state files |
+| `!backup` | Create one complete backup containing all three state stores |
 | `!stats` | Show counters since the last restart |
 | `!quiet on/off` | Hide or show the per-message decision line in the terminal |
 | `!digest` | Print today's digest now |
@@ -163,49 +163,64 @@ Send these commands from the admin number in any chat:
 
 ## The dashboard
 
-The local web dashboard is still under development. The loopback-only server and the first Phase-1 design demo are included:
+The optional local dashboard is wired to live bot data. It runs inside the bot process, binds to `127.0.0.1`, and makes no external runtime requests. Other devices on your network can't reach it.
 
-- It runs inside the bot process and binds to `127.0.0.1` only. Other devices on your network can't reach it
-- Every route requires an `Authorization: Bearer <token>` header. A missing header, wrong scheme, or wrong token returns the same bare `401`
-- If you leave `DASHBOARD_TOKEN` empty or choose a busy port, the server won't start. It prints one clear error, and your bot continues running
-- Shutdown closes the listener and allows a short grace period for active requests. It then force-closes remaining connections so a browser tab can't hang Ctrl+C
+- **Status** shows live counters, the digest, misses and contexts, plus owner handoffs.
+- **Console** shows the five log files and filterable VirusTotal results.
+- **Messages** shows DM and group history with THEM, BOT, and YOU labels. Media appears as text notes, not clickable files.
+- **Review** supports single and batch approval or rejection using real queue IDs.
+- **Admin** provides all 32 non-review command forms through the same behavior as the WhatsApp admin commands.
 
-The server routes are `GET /health` and `GET /`. The health route returns uptime. `/` serves the built frontend after `npm run build:dashboard`. You'll get a clean `503` when no build exists.
+Chat updates, logs, link verdicts, and stats ticks arrive over Server-Sent Events (SSE). The browser gets a single-use, 15-second ticket for each stream; the main token never enters the stream URL.
 
-The current demo uses synthetic data only and includes Status, Console, Messages, Admin, and Review screens. No live bot data is connected, and demo actions do not change the bot or its data. Reduced-motion controls, native nested scrolling, and modal scroll locking are included.
+Only the built login shell and its assets are public. Health and data routes are protected, along with mutations and SSE-ticket creation. They require `Authorization: Bearer <DASHBOARD_TOKEN>`. You enter the token once per tab. It's kept in `sessionStorage`, not `localStorage` or page URLs, and is cleared on logout or a `401`. If the browser can't clear it, the page tells you to close the tab.
 
-To open the demo without starting the bot:
+Reads use separate read-only database connections. Mutations go through the existing admin functions and write a `[DASHBOARD]` audit entry. There's no second implementation of the bot's business rules.
 
-```bash
-npm run dev:dashboard
-```
+If you leave `DASHBOARD_TOKEN` empty or choose a busy port, the server won't start. It prints one clear error, and your bot continues running. Shutdown gives active requests a short grace period before closing remaining connections.
 
-Then open `http://127.0.0.1:7801`. For the production build, run `npm run build:dashboard` and serve `src/dashboard/dist/` with any local static server.
+To use the dashboard:
 
-If you'd like to try the authenticated health route, start the bot first. Set `DASHBOARD_TOKEN` in your terminal to the same value used by the bot, then run:
+1. Set `DASHBOARD_TOKEN` and `DASHBOARD_PORT` in `.env`.
+2. Build the frontend:
+
+   ```bash
+   npm run build:dashboard
+   ```
+
+3. Run `npm start` and open `http://127.0.0.1:7800`, or your configured port.
+
+You'll need to rerun that build command after changing the frontend. Without a build, `/` returns `503 frontend_not_built`. To check the authenticated health route, set `DASHBOARD_TOKEN` in your terminal to the same value and run:
 
 ```bash
 curl -H "Authorization: Bearer $DASHBOARD_TOKEN" http://127.0.0.1:7800/health
 ```
 
-Live data wiring and the remaining production screens will arrive in 6.6.0.
+Browser file upload and clickable saved-media links are not included. The WhatsApp self-chat commands remain available as the full-control backup.
 
 ## Testing
 
-You can run the full suite and the separate dashboard checks with:
+For normal verification, run:
 
 ```bash
 npm test
+```
+
+You'll get **941 checks plus a boot test**. They cover bot behavior, dashboard APIs, real browser flows, full-stack wiring, and fault injection for failed disk writes and backups. The boot test starts the real `bot.js` with stubbed WhatsApp and checks a clean Ctrl+C shutdown.
+
+Run a dashboard group or the separate performance check when you need it:
+
+```bash
+npm run test:dashboard
 npm run test:dashboard:frontend
 npm run test:dashboard:browser
+npm run test:dashboard:fullstack
 npm run test:dashboard:performance
 ```
 
-For normal verification, you'll only need `npm test`. Use the other commands when you'd like to rerun a dashboard check on its own.
+You'll find 18 checks in the performance suite. It's separate because frame cadence depends on your browser and hardware.
 
-The full chain runs seventeen suites plus a boot suite. The boot suite starts the real `bot.js` with stubbed WhatsApp and checks a clean Ctrl+C shutdown. The dashboard checks cover frontend helpers, production-browser controls, keyboard and focus flows, dialogs, responsive layouts, reduced motion, local-only requests, and page scaling. The performance check is separate because frame cadence depends on the local browser and hardware.
-
-The suites run offline. They use test data, not your real WhatsApp session. WhatsApp, network access, and the embedding model are stubbed. Each suite snapshots and restores the project files it touches.
+The suites run offline with synthetic data. Temporary stores isolate fault-injection tests. Other suites snapshot and restore the project files they touch. No real WhatsApp session or external service is used, and secret values are never printed.
 
 ## Project layout
 
@@ -220,18 +235,20 @@ src/
   sendGuard.js        send pacing, hourly cap, identical-text suppression
   embeddings.js       all-MiniLM-L6-v2 wrapper
   humanNeeded.js      three-layer human-needed detection
-  dashboard.js        the local dashboard server: auth, routes, fail-closed boot
-  dashboard/web/      the React dashboard demo and its local assets
+  dashboard.js        the live local dashboard server: auth, routes, and SSE
+  dashboardData.js    bounded read-only queries and log/chat readers
+  eventBus.js         in-process live-event bridge
+  dashboard/web/      the live React dashboard and its bundled assets
   memory.js           chat memory, retention sweeps, flush timer
   admin.js            the self-chat command surface
   ...                 tracking, digest, notify, pause, reconnect, logging, db, text,
                       state, util, embedCache, handoff, mediaSend, misses
-test/                 the seventeen suites, boot checks, and their stubs
+test/                 unit, integration, browser, durability, performance, and boot suites
 ```
 
 ## Roadmap
 
-- **6.6.0** will add dashboard screens for live chat, link scans, and logs, followed by admin controls.
+- **6.6.0** is being prepared with live dashboard screens for chat, link scans, logs, review, or admin controls.
 - **Later versions** may cover the postponed Baileys migration, voice messages, text extraction from images, scheduled broadcasts, and group moderation.
 - **Cloud LLMs, a plugin system, and multi-session support** aren't planned for now.
 
@@ -269,7 +286,7 @@ If you find a bug or need a feature, use [GitHub Issues](https://github.com/brai
 - Customer replies keep the `QUICK REPLY : ` prefix. It distinguishes bot replies from owner replies and is deliberate.
 - The `memory/`, `logs/`, `media/`, and `llm_context/` directories hold data. The bot creates them on first run, and Git ignores them.
 - The bot sends through a WhatsApp Web session, which is against the consumer app's terms. Use a number you can afford to lose, and avoid high message volumes. The send guard reduces risk but doesn't remove it.
-- If you enable the dashboard, you'll need a long, random `DASHBOARD_TOKEN`. It protects your logs from anyone who can reach the port.
+- If you enable the dashboard, generate a unique `DASHBOARD_TOKEN` with at least 32 random bytes. It protects your logs and admin actions from anyone who can reach the port.
 
 ## License
 

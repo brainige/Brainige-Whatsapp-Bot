@@ -9,7 +9,7 @@
 const path = require("path")
 const fs = require("fs-extra")
 
-const { PATHS, VERSION, BRAND_NAME, OWNER_DISPLAY, saveSettings, saveJSON } = require("./config")
+const { PATHS, VERSION, BRAND_NAME, OWNER_DISPLAY, saveSettingsResult, saveJSON } = require("./config")
 const state = require("./state")
 const { normalize, canonicalize } = require("./text")
 const { getNumber } = require("./util")
@@ -50,13 +50,72 @@ function formatIds(ids) {
 // The one place a pending row becomes a knowledge-base entry — the single
 // !approve and the numbered !approve <spec> both route through it, so there is
 // a single commit + remove path to keep correct.
+const reviewMutationLocks = new Set()
 async function approveRowById(id) {
+    if (reviewMutationLocks.has(id)) return { ok: false, busy: true, id }
+    reviewMutationLocks.add(id)
+    try { return await approveRowByIdUnlocked(id) }
+    finally { reviewMutationLocks.delete(id) }
+}
+
+async function approveRowByIdUnlocked(id) {
     const row = deps.reviewDB.prepare("SELECT * FROM pending WHERE id = ?").get(id)
     if (!row) return { ok: false, gone: true }
-    const ok = await deps.commitKnowledge(row.question, row.answer)
-    if (!ok) return { ok: false, failed: true }
-    deps.reviewDelete(row.id)
+    let commit
+    try {
+        if (typeof deps.commitKnowledgeResult === "function") {
+            const detailed = await deps.commitKnowledgeResult(row.question, row.answer)
+            commit = typeof detailed === "boolean"
+                ? { ok: detailed, reason: detailed ? undefined : "legacy_failure" }
+                : detailed
+        } else {
+            const ok = await deps.commitKnowledge(row.question, row.answer)
+            commit = { ok, reason: ok ? undefined : "legacy_failure" }
+        }
+    } catch (e) {
+        logError("admin.approveRowById", "knowledge commit threw before pending review deletion", e)
+        commit = { ok: false, reason: "persistence", rollbackFailed: false }
+    }
+    if (!commit || commit.ok !== true) {
+        const reason = commit && commit.reason ? commit.reason : "legacy_failure"
+        const failure = { ok: false, failed: true, reason, id: row.id }
+        if (reason === "persistence" || reason === "recovery_required") {
+            failure.save_failed = true
+            failure.rollbackFailed = reason === "recovery_required" || !!(commit && commit.rollbackFailed)
+        }
+        return failure
+    }
+    const removed = deps.reviewDelete(row.id)
+    if (!removed) {
+        let stillPending = false
+        try { stillPending = !!deps.reviewDB.prepare("SELECT 1 AS found FROM pending WHERE id = ?").get(row.id) }
+        catch { stillPending = true }
+        if (stillPending) {
+            const err = new Error(`pending review id ${row.id}`)
+            logError("admin.approveRowById", "knowledge committed but pending review deletion failed", err)
+            try { require("./notify").notifyAdmin(`🚨 Review #${row.id} was committed, but its pending row could not be removed. Do NOT approve it again; check logs/errors.txt.`) } catch { }
+            return { ok: false, committed: true, delete_failed: true, id: row.id }
+        }
+    }
     return { ok: true, id: row.id }
+}
+
+// Every approve/reject door uses the same per-ID lock. Chat keeps its legacy
+// already-missing-row success; dashboard gets a strict not_found result.
+async function rejectRowById(id, options) {
+    const o = options || {}
+    if (reviewMutationLocks.has(id)) return { ok: false, busy: true, id }
+    reviewMutationLocks.add(id)
+    try {
+        const row = deps.reviewDB.prepare("SELECT id FROM pending WHERE id = ?").get(id)
+        if (!row) return { ok: !!o.missingOk, gone: true, id }
+        const removed = deps.reviewDelete(id)
+        if (removed) return { ok: true, id }
+        let stillPending = true
+        try { stillPending = !!deps.reviewDB.prepare("SELECT 1 AS found FROM pending WHERE id = ?").get(id) } catch { }
+        if (!stillPending && o.missingOk) return { ok: true, id }
+        return { ok: false, delete_failed: true, id }
+    } finally { reviewMutationLocks.delete(id) }
 }
 
 // Turn "<spec>" (e.g. "1-3", "1,4", "2") into the ids behind the numbers the
@@ -90,12 +149,222 @@ function resolveShownSelection(spec) {
     return { ok: true, ids }
 }
 
-async function handleCommand(message, user, rawMsg) {
-    if (!isAdminChannel(user, message)) return false
-    const msg = rawMsg.trim()
-    logAdminActivity(`[CMD] ${msg}`)
+function collectStats(readDbs) {
+    const dbs = readDbs || {}
+    const convoDB = dbs.convoDB || deps.convoDB
+    const knowledgeDB = dbs.knowledgeDB || deps.knowledgeDB
+    const reviewDB = dbs.reviewDB || deps.reviewDB
+    const kCount = state.knowledgeCache.length
+    const pendingReview = reviewDB
+        ? reviewDB.prepare("SELECT COUNT(*) as c FROM pending").get().c
+        : deps.reviewQueueCount()
+    return {
+        version: VERSION,
+        knowledge_entries: kCount,
+        embedded_entries: state.knowledgeCache.filter(r => r.embedding != null).length,
+        pending_review: pendingReview,
+        users_in_memory: Object.keys(state.persistentMemory).length,
+        active_contexts: state.convoMemory.size,
+        dm_messages: convoDB.prepare("SELECT COUNT(*) as c FROM conversations WHERE user NOT LIKE '%@g.us'").get().c,
+        group_messages: convoDB.prepare("SELECT COUNT(*) as c FROM conversations WHERE user LIKE '%@g.us'").get().c,
+        llm_calls: state.llmCallCount,
+        knowledge_hits: state.knowledgeHitCount,
+        semantic_ready: !!state.embedReady,
+        llm_available: !!state.llmAvailable,
+        learning: !!state.settings.learning,
+        blacklisted_users: state.settings.blacklist.length,
+        learn_blocked: state.settings.learnBlock.length,
+        whitelisted_groups: state.settings.groupWhitelist.length,
+        blocked_groups: state.settings.groupBlacklist.length,
+        dnd: { ...state.settings.dndSchedule },
+        dry_run: !!state.settings.dryRun,
+        quiet: !!state.settings.quiet,
+        debug: !!state.settings.debug,
+        global_pause_until: state.globalPauseUntil || 0,
+        globally_paused: require("./pause").isGloballyPaused(),
+        top_used: knowledgeDB.prepare("SELECT message, uses FROM knowledge ORDER BY uses DESC LIMIT 3").all()
+    }
+}
+
+function formatStatsText(stats) {
+    const kCount = stats.knowledge_entries
+    const topStr = stats.top_used.map(r => `  "${r.message.substring(0, 30)}..." (${r.uses}x)`).join("\n") || "  (none yet)"
+    return `📊 Bot Stats v${stats.version}\n──────────────────────\n` +
+        `Knowledge entries  : ${kCount}\n` +
+        `Embedded entries   : ${stats.embedded_entries}/${kCount}\n` +
+        `Pending review     : ${stats.pending_review}\n` +
+        `Users in memory    : ${stats.users_in_memory}\n` +
+        `Active contexts    : ${stats.active_contexts}\n` +
+        `DM messages        : ${stats.dm_messages}\n` +
+        `Group messages     : ${stats.group_messages}\n` +
+        `LLM calls (session): ${stats.llm_calls}\n` +
+        `Knowledge hits (s) : ${stats.knowledge_hits}\n` +
+        `Semantic model     : ${stats.semantic_ready ? "✅ ready" : "⏳ loading"}\n` +
+        `LM Studio          : ${stats.llm_available ? "✅ online" : "⚠️ offline"}\n` +
+        `Learning           : ${stats.learning ? "ON ✅" : "OFF ⛔"}\n` +
+        `Blacklisted users  : ${stats.blacklisted_users}\n` +
+        `Learn-blocked      : ${stats.learn_blocked}\n` +
+        `Whitelisted groups : ${stats.whitelisted_groups}\n` +
+        `Blocked groups     : ${stats.blocked_groups}\n` +
+        `DND quiet hours    : ${stats.dnd.enabled ? `${stats.dnd.start}–${stats.dnd.end} IST` : "off"}\n` +
+        `Dry-run            : ${stats.dry_run ? "ON 🧪" : "off"}\n` +
+        `Quiet              : ${stats.quiet ? "ON 🤫" : "off"}\n` +
+        `Debug              : ${stats.debug ? "ON 🐞" : "off"}\n\n` +
+        `Top used entries:\n${topStr}`
+}
+
+function collectContexts() {
+    const rows = []
+    for (const [u, ctx] of state.convoMemory.entries()) {
+        rows.push({
+            id: getNumber(u),
+            messages: ctx.messages.length,
+            age_s: Math.round((Date.now() - ctx.lastActivity) / 1000),
+            tone: ctx.profile ? ctx.profile.tone : "?"
+        })
+    }
+    return rows
+}
+
+function collectHandoffs() {
+    const rows = []
+    for (const chatId of state.handoffUntil.keys()) {
+        const remainingMs = require("./handoff").handoffRemainingMs(chatId)
+        if (remainingMs > 0) rows.push({ id: getNumber(chatId), remaining_s: Math.ceil(remainingMs / 1000) })
+    }
+    return rows
+}
+
+/* Apply one knowledge DB + JSON mutation. A JSON failure throws inside the
+   synchronous SQLite transaction, so the DB rolls back before live entries
+   or search caches are replaced. File rollback uses the same exact-byte
+   helpers as commitKnowledgeResult; crash-safe cross-store atomicity is out
+   of scope. */
+function runKnowledgeMutation(nextEntries, dbWork) {
+    const previousEntries = state.knowledge.entries
+    const candidateData = { ...state.knowledge, entries: nextEntries }
+    const canRestore = typeof deps.knowledgeBytes === "function" &&
+        typeof deps.restoreKnowledgeBytes === "function" &&
+        typeof deps.serializeKnowledgeJSON === "function"
+    let previousRaw = null
+    let candidateRaw = null
+    if (canRestore) {
+        try {
+            previousRaw = deps.knowledgeBytes()
+            candidateRaw = deps.serializeKnowledgeJSON(candidateData)
+        } catch (e) {
+            logError("admin.runKnowledgeMutation", "could not snapshot knowledge.json before mutation", e)
+            return { ok: false, rollbackFailed: false }
+        }
+    }
+    let saveAttempted = false
+    try {
+        const mutateTx = deps.knowledgeDB.transaction(() => {
+            dbWork()
+            state.knowledge.entries = nextEntries
+            saveAttempted = true
+            if (deps.saveKnowledgeJSON(candidateData) === false) throw new Error("knowledge.json durable save failed")
+        })
+        mutateTx()
+    } catch (e) {
+        state.knowledge.entries = previousEntries
+        let rollbackFailed = false
+        if (saveAttempted) {
+            if (!canRestore) {
+                rollbackFailed = true
+            } else {
+                let currentRaw
+                try { currentRaw = deps.knowledgeBytes() }
+                catch { rollbackFailed = true }
+                if (!rollbackFailed) {
+                    if (currentRaw === candidateRaw) {
+                        if (!deps.restoreKnowledgeBytes(previousRaw)) rollbackFailed = true
+                    } else if (currentRaw !== previousRaw) {
+                        rollbackFailed = true
+                    }
+                }
+            }
+        }
+        logError("admin.runKnowledgeMutation", rollbackFailed
+            ? "knowledge mutation failed and JSON rollback needs owner recovery"
+            : "knowledge mutation failed; database transaction rolled back", e)
+        return { ok: false, rollbackFailed }
+    }
+    // The mutation is durable now. A cache rebuild problem is logged, not
+    // misreported as a failed disk write.
+    try { deps.refreshKnowledgeCache() }
+    catch (e) { logError("admin.runKnowledgeMutation", "search-cache refresh after durable mutation failed", e) }
+    return { ok: true, rollbackFailed: false }
+}
+function knowledgeMutationFailureReply(replyOrLog, result) {
+    return replyOrLog(result.rollbackFailed
+        ? "🚨 Knowledge change was not saved and JSON recovery is required. Check logs/errors.txt before retrying."
+        : "⚠️ Knowledge change was not saved. Previous data is intact; check logs/errors.txt.")
+}
+
+/* Settings mutations are synchronous so no chat/digest/dashboard work can
+   interleave between snapshot, mutation, save, and rollback. Root object
+   identity is preserved; nested container identity is not part of the contract. */
+function restoreSettingsSnapshot(snapshot, globalPauseUntil) {
+    for (const key of Object.keys(state.settings)) {
+        if (!Object.prototype.hasOwnProperty.call(snapshot, key)) delete state.settings[key]
+    }
+    for (const key of Object.keys(snapshot)) {
+        if (!Object.prototype.hasOwnProperty.call(state.settings, key)) state.settings[key] = undefined
+    }
+    Object.assign(state.settings, snapshot)
+    state.globalPauseUntil = globalPauseUntil
+}
+function runSettingsMutation(mutate) {
+    let snapshot
+    let globalPauseUntil
+    try {
+        snapshot = structuredClone(state.settings)
+        globalPauseUntil = state.globalPauseUntil
+    } catch (e) {
+        logError("admin.runSettingsMutation", "settings snapshot failed before mutation", e)
+        return { ok: false, rollbackFailed: false }
+    }
+    try {
+        mutate()
+    } catch (e) {
+        restoreSettingsSnapshot(snapshot, globalPauseUntil)
+        logError("admin.runSettingsMutation", "settings mutation threw; runtime state rolled back", e)
+        return { ok: false, rollbackFailed: false }
+    }
+    let saved
+    try { saved = saveSettingsResult() }
+    catch (e) {
+        saved = { ok: false, rollbackFailed: true }
+        logError("admin.runSettingsMutation", "settings save threw; disk state is unknown", e)
+    }
+    if (saved.ok) return { ok: true, rollbackFailed: false }
+    restoreSettingsSnapshot(snapshot, globalPauseUntil)
+    return { ok: false, rollbackFailed: !!saved.rollbackFailed }
+}
+function settingsMutationFailureReply(replyOrLog, result) {
+    return replyOrLog(result.rollbackFailed
+        ? "🚨 Settings change was not saved and settings.json recovery is required. Runtime was rolled back, but the file may differ. Do not retry before checking logs/errors.txt."
+        : "⚠️ Settings change was not saved. The runtime change was rolled back; check logs/errors.txt before retrying.")
+}
+
+/* One implementation, two doors. Chat keeps its WhatsApp reply behavior;
+   the dashboard collects the exact same replies into a JSON result. */
+async function executeCommand(rawMsg, options) {
+    const o = options || {}
+    const source = o.source === "dashboard" ? "dashboard" : "chat"
+    const message = o.message || null
+    const replies = o.replies || null
+    const dbOverrides = o.dbOverrides || null
+    const msg = String(rawMsg == null ? "" : rawMsg).trim()
+    logAdminActivity(`${source === "dashboard" ? "[DASHBOARD]" : "[CMD]"} ${msg}`)
 
     const replyOrLog = async (text) => {
+        if (source === "dashboard") {
+            logAdminActivity(`[DASHBOARD REPLY] ${text}`)
+            if (replies) replies.push(text)
+            return true
+        }
         logAdminActivity(`[REPLY] ${text}`)
         require("./tracking").preRegisterBotText(text)
         await message.reply(text)
@@ -120,11 +389,13 @@ async function handleCommand(message, user, rawMsg) {
     }
     if (msg === "!pause") {
         const until = Date.now() + state.settings.globalPauseDuration * 1000
-        require("./pause").setGlobalPause(until)
+        const saved = runSettingsMutation(() => require("./pause").setGlobalPause(until, false))
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(`⏸ Bot globally paused (${state.settings.globalPauseDuration}s).`)
     }
     if (msg === "!resume") {
-        require("./pause").setGlobalPause(0)
+        const saved = runSettingsMutation(() => require("./pause").setGlobalPause(0, false))
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog("▶️ Bot resumed.")
     }
     if (msg.startsWith("!train ")) {
@@ -134,7 +405,7 @@ async function handleCommand(message, user, rawMsg) {
             const q = content.substring(0, split).trim()
             const a = content.substring(split + 1).trim()
             const ok = await deps.learn(q, a)
-            return replyOrLog(ok ? `✅ Trained:\nQ: ${q}\nA: ${a}` : `⚠️ Entry rejected by quality filters.`)
+            return replyOrLog(ok ? `✅ Trained:\nQ: ${q}\nA: ${a}` : `⚠️ Entry was not saved. It may be a duplicate, rejected by quality filters, or knowledge.json could not be written. Check logs/errors.txt.`)
         }
         return replyOrLog("⚠️ Format: !train question|answer")
     }
@@ -144,59 +415,68 @@ async function handleCommand(message, user, rawMsg) {
         // price?" silently removed 0 rows. Canonicalize the input to match.
         const target = normalize(canonicalize(msg.slice(8).trim()))
         const before = state.knowledge.entries.length
-        state.knowledge.entries = state.knowledge.entries.filter(e => normalize(e.message) !== target)
-        const removed = before - state.knowledge.entries.length
-        deps.saveKnowledgeJSON(state.knowledge)
-        deps.knowledgeDB.prepare("DELETE FROM knowledge WHERE message = ?").run(target)
-        deps.refreshKnowledgeCache()   // rebuilds cache + word-index from DB truth (a manual splice would leave the word-index serving deleted entries)
+        const nextEntries = state.knowledge.entries.filter(e => normalize(e.message) !== target)
+        const removed = before - nextEntries.length
+        const saved = runKnowledgeMutation(nextEntries, () => {
+            deps.knowledgeDB.prepare("DELETE FROM knowledge WHERE message = ?").run(target)
+        })
+        if (!saved.ok) return knowledgeMutationFailureReply(replyOrLog, saved)
         return replyOrLog(`🗑️ Removed ${removed} entr${removed === 1 ? "y" : "ies"}.`)
     }
     if (msg.startsWith("!blacklist ")) {
         const target = msg.slice(11).trim()
         if (target && !state.settings.blacklist.includes(target)) {
-            state.settings.blacklist.push(target)
-            saveSettings()
+            const saved = runSettingsMutation(() => { state.settings.blacklist.push(target) })
+            if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
             return replyOrLog(`🚫 Blacklisted: ${target} (no reply, no learning — logging continues)`)
         }
         return replyOrLog(`ℹ️ Already blacklisted.`)
     }
     if (msg.startsWith("!whitelist ")) {
         const target = msg.slice(11).trim()
-        state.settings.blacklist = state.settings.blacklist.filter(u => u !== target)
-        saveSettings()
+        const saved = runSettingsMutation(() => {
+            state.settings.blacklist = state.settings.blacklist.filter(u => u !== target)
+        })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(`✅ Un-blacklisted: ${target}`)
     }
     if (msg.startsWith("!learn_block ")) {
         const target = msg.slice(13).trim()
         if (target && !state.settings.learnBlock.includes(target)) {
-            state.settings.learnBlock.push(target)
-            saveSettings()
+            const saved = runSettingsMutation(() => { state.settings.learnBlock.push(target) })
+            if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
             return replyOrLog(`⛔ Learning blocked from: ${target} (replies continue normally)`)
         }
         return replyOrLog(`ℹ️ Already learn-blocked.`)
     }
     if (msg.startsWith("!learn_allow ")) {
         const target = msg.slice(13).trim()
-        state.settings.learnBlock = state.settings.learnBlock.filter(u => u !== target)
-        saveSettings()
+        const saved = runSettingsMutation(() => {
+            state.settings.learnBlock = state.settings.learnBlock.filter(u => u !== target)
+        })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(`✅ Learning re-enabled from: ${target}`)
     }
     if (msg === "!learning on") {
-        state.settings.learning = true; saveSettings()
+        const saved = runSettingsMutation(() => { state.settings.learning = true })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog("✅ Learning enabled.")
     }
     if (msg === "!learning off") {
-        state.settings.learning = false; saveSettings()
+        const saved = runSettingsMutation(() => { state.settings.learning = false })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog("⛔ Learning disabled.")
     }
     if (msg.startsWith("!group_allow")) {
         let target = msg.slice(12).trim()
-        if (!target && message.from.endsWith("@g.us")) target = message.from
+        if (!target && source !== "dashboard" && message && message.from.endsWith("@g.us")) target = message.from
         if (target) {
             if (!state.settings.groupWhitelist.includes(target)) {
-                state.settings.groupWhitelist.push(target)
-                state.settings.groupBlacklist = state.settings.groupBlacklist.filter(g => g !== target)
-                saveSettings()
+                const saved = runSettingsMutation(() => {
+                    state.settings.groupWhitelist.push(target)
+                    state.settings.groupBlacklist = state.settings.groupBlacklist.filter(g => g !== target)
+                })
+                if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
                 return replyOrLog(`✅ Group allowed: ${target}`)
             }
             return replyOrLog(`ℹ️ Group already allowed.`)
@@ -205,12 +485,14 @@ async function handleCommand(message, user, rawMsg) {
     }
     if (msg.startsWith("!group_block")) {
         let target = msg.slice(12).trim()
-        if (!target && message.from.endsWith("@g.us")) target = message.from
+        if (!target && source !== "dashboard" && message && message.from.endsWith("@g.us")) target = message.from
         if (target) {
             if (!state.settings.groupBlacklist.includes(target)) {
-                state.settings.groupBlacklist.push(target)
-                state.settings.groupWhitelist = state.settings.groupWhitelist.filter(g => g !== target)
-                saveSettings()
+                const saved = runSettingsMutation(() => {
+                    state.settings.groupBlacklist.push(target)
+                    state.settings.groupWhitelist = state.settings.groupWhitelist.filter(g => g !== target)
+                })
+                if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
                 return replyOrLog(`🚫 Group blocked: ${target}`)
             }
             return replyOrLog(`ℹ️ Group already blocked.`)
@@ -255,11 +537,20 @@ async function handleCommand(message, user, rawMsg) {
         if (picked.empty) return replyOrLog("⚠️ Nothing listed yet — use !review 2-10 first.")
         if (picked.malformed) return replyOrLog("⚠️ Format: !approve <numbers> — e.g. !approve 1,3 or !approve 2-5")
         if (picked.rejected) return replyOrLog(`⚠️ Unknown number${picked.bad.length > 1 ? "s" : ""} ${picked.bad.join(", ")} — shown ${picked.lo}–${picked.hi}. Nothing committed.`)
-        const committed = [], skipped = []
+        const committed = [], skipped = [], partial = [], inProgress = [], saveFailed = [], recoveryRequired = []
         for (const id of picked.ids) {
             const res = await approveRowById(id)
-            if (res.ok) committed.push(id); else skipped.push(id)
+            if (res.ok) committed.push(id)
+            else if (res.delete_failed) partial.push(id)
+            else if (res.busy) inProgress.push(id)
+            else if (res.save_failed && res.rollbackFailed) recoveryRequired.push(id)
+            else if (res.save_failed) saveFailed.push(id)
+            else skipped.push(id)
         }
+        if (inProgress.length) return replyOrLog(`⚠️ Entry id${inProgress.length === 1 ? "" : "s"} ${formatIds(inProgress)} ${inProgress.length === 1 ? "is" : "are"} already being changed. Try again after that action finishes.`)
+        if (partial.length) return replyOrLog(`🚨 Knowledge committed, but pending deletion failed for id${partial.length === 1 ? "" : "s"} ${formatIds(partial)}. Do NOT approve again; check logs/errors.txt.`)
+        if (recoveryRequired.length) return replyOrLog(`🚨 Knowledge storage needs recovery for id${recoveryRequired.length === 1 ? "" : "s"} ${formatIds(recoveryRequired)}. Pending row${recoveryRequired.length === 1 ? " is" : "s are"} kept. Do NOT retry before checking logs/errors.txt.${committed.length ? ` Approved separately: ${formatIds(committed)}.` : ""}`)
+        if (saveFailed.length) return replyOrLog(`⚠️ Knowledge was not saved for id${saveFailed.length === 1 ? "" : "s"} ${formatIds(saveFailed)}. Pending row${saveFailed.length === 1 ? " is" : "s are"} kept; check logs/errors.txt.${committed.length ? ` Approved separately: ${formatIds(committed)}.` : ""}`)
         if (committed.length === 0) return replyOrLog("⚠️ Nothing committed — those entries are gone or already in the knowledge base.")
         let out = `✅ Approved ${committed.length} (${committed.length === 1 ? "id" : "ids"} ${formatIds(committed)})`
         if (skipped.length) out += `\n⚠️ ${skipped.length} left pending (gone or a duplicate).`
@@ -269,6 +560,11 @@ async function handleCommand(message, user, rawMsg) {
         if (!state.reviewCurrentId) return replyOrLog("⚠️ Nothing shown yet — use !review first.")
         const res = await approveRowById(state.reviewCurrentId)
         if (res.gone) { state.reviewCurrentId = null; return replyOrLog("⚠️ Entry no longer exists.") }
+        if (res.busy) return replyOrLog("⚠️ This entry is already being changed. Try again after that action finishes.")
+        if (res.save_failed) return replyOrLog(res.rollbackFailed
+            ? `🚨 Knowledge storage needs recovery. Pending row #${state.reviewCurrentId} is kept. Do NOT retry before checking logs/errors.txt.`
+            : `⚠️ Knowledge was not saved. Pending row #${state.reviewCurrentId} is kept; check logs/errors.txt.`)
+        if (res.delete_failed) return replyOrLog(`🚨 Knowledge committed, but pending row #${state.reviewCurrentId} could not be removed. Do NOT approve again; check logs/errors.txt.`)
         if (!res.ok) return replyOrLog("⚠️ Commit failed (likely a duplicate of an existing entry) — use !reject to discard it.")
         state.reviewCurrentId = null
         const next = deps.reviewNext()
@@ -279,16 +575,21 @@ async function handleCommand(message, user, rawMsg) {
         if (picked.empty) return replyOrLog("⚠️ Nothing listed yet — use !review 2-10 first.")
         if (picked.malformed) return replyOrLog("⚠️ Format: !reject <numbers> — e.g. !reject 1,3 or !reject 2-5")
         if (picked.rejected) return replyOrLog(`⚠️ Unknown number${picked.bad.length > 1 ? "s" : ""} ${picked.bad.join(", ")} — shown ${picked.lo}–${picked.hi}. Nothing changed.`)
-        const removed = []
+        const removed = [], busy = []
         for (const id of picked.ids) {
-            if (deps.reviewDelete(id)) removed.push(id)
+            const result = await rejectRowById(id, { missingOk: true })
+            if (result.ok) removed.push(id)
+            else if (result.busy) busy.push(id)
         }
+        if (busy.length) return replyOrLog(`⚠️ Entry id${busy.length === 1 ? "" : "s"} ${formatIds(busy)} ${busy.length === 1 ? "is" : "are"} already being changed. Try again after that action finishes.`)
         if (removed.length === 0) return replyOrLog("⚠️ Nothing discarded — those entries are already gone.")
         return replyOrLog(`🗑️ Rejected ${removed.length} (${removed.length === 1 ? "id" : "ids"} ${formatIds(removed)})`)
     }
     if (msg === "!reject") {
         if (!state.reviewCurrentId) return replyOrLog("⚠️ Nothing shown yet — use !review first.")
-        deps.reviewDelete(state.reviewCurrentId)
+        const removed = await rejectRowById(state.reviewCurrentId, { missingOk: true })
+        if (removed.busy) return replyOrLog("⚠️ This entry is already being changed. Try again after that action finishes.")
+        if (removed.delete_failed) return replyOrLog("⚠️ Failed to remove the pending entry. Check logs/errors.txt and try !review again.")
         state.reviewCurrentId = null
         const next = deps.reviewNext()
         return replyOrLog(`🗑️ Discarded.${next ? `\n\nNext pending (#${next.id}):\nQ: ${next.question}\nA: ${next.answer}\n!approve / !reject` : "\nQueue is now empty."}`)
@@ -315,10 +616,13 @@ async function handleCommand(message, user, rawMsg) {
         const newA = content.substring(split + 1).trim()
         const row = deps.knowledgeDB.prepare("SELECT id FROM knowledge WHERE message = ?").get(oldQ)
         if (!row) return replyOrLog(`⚠️ No entry found for:\n"${oldQ.substring(0, 60)}"`)
-        deps.knowledgeDB.prepare("UPDATE knowledge SET reply = ?, embedding = NULL WHERE id = ?").run(newA.substring(0, 500), row.id)
-        for (const e of state.knowledge.entries) if (normalize(e.message) === oldQ) e.reply = newA.substring(0, 500)
-        deps.saveKnowledgeJSON(state.knowledge)
-        deps.refreshKnowledgeCache()
+        const nextEntries = state.knowledge.entries.map(e => normalize(e.message) === oldQ
+            ? { ...e, reply: newA.substring(0, 500) }
+            : e)
+        const saved = runKnowledgeMutation(nextEntries, () => {
+            deps.knowledgeDB.prepare("UPDATE knowledge SET reply = ?, embedding = NULL WHERE id = ?").run(newA.substring(0, 500), row.id)
+        })
+        if (!saved.ok) return knowledgeMutationFailureReply(replyOrLog, saved)
         const { getEmbedding } = require("./embeddings")
         const emb = await getEmbedding(oldQ)
         if (emb) {
@@ -330,18 +634,23 @@ async function handleCommand(message, user, rawMsg) {
     if (msg === "!backup") {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-")
         const dir = path.join(PATHS.LOG_BACKUPS, `backup_${stamp}`)
+        const staging = dir + ".tmp"
         try {
-            fs.ensureDirSync(dir)
-            // WAL mode: checkpoint the live database into its main file first,
-            // so the copy is complete (a raw copy of a WAL-mode .db alone can
-            // miss the newest writes).
-            try { deps.convoDB.pragma("wal_checkpoint(TRUNCATE)") } catch { }
-            fs.copySync("./memory/knowledge.json", path.join(dir, "knowledge.json"))
-            fs.copySync("./memory/settings.json", path.join(dir, "settings.json"))
-            fs.copySync("./memory/conversations.db", path.join(dir, "conversations.db"))
+            fs.removeSync(staging)
+            fs.ensureDirSync(staging)
+            fs.copySync(PATHS.KNOWLEDGE, path.join(staging, "knowledge.json"))
+            fs.copySync(PATHS.SETTINGS, path.join(staging, "settings.json"))
+            // better-sqlite3's documented online backup includes WAL contents
+            // and rejects on failure: https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#backupdestination-options---promise
+            await deps.convoDB.backup(path.join(staging, "conversations.db"))
+            // Publish only a complete three-file backup. Any earlier failure
+            // leaves the staging folder for cleanup, never a success reply.
+            fs.moveSync(staging, dir)
             return replyOrLog(`💾 Backed up to ${dir}`)
         } catch (e) {
-            return replyOrLog(`⚠️ Backup failed: ${e.message}`)
+            try { fs.removeSync(staging) } catch { }
+            logError("admin.backup", "backup failed; staging removed and no backup success was reported", e)
+            return replyOrLog("⚠️ Backup failed — no complete backup was saved. Check logs/errors.txt.")
         }
     }
     if (msg.startsWith("!changet ")) {
@@ -350,13 +659,13 @@ async function handleCommand(message, user, rawMsg) {
         const secs = Number(parts[parts.length - 1])
         if (!Number.isFinite(secs) || secs < 0) return replyOrLog("⚠️ Seconds must be a number ≥ 0.")
         if (parts[0].toLowerCase() === "global" && parts.length === 2) {
-            state.settings.globalPauseDuration = secs
-            saveSettings()
+            const saved = runSettingsMutation(() => { state.settings.globalPauseDuration = secs })
+            if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
             return replyOrLog(`✅ Global !pause duration set to ${secs}s.`)
         }
         const target = parts.slice(0, -1).join(" ")
-        state.settings.customPauseDurations[target] = secs
-        saveSettings()
+        const saved = runSettingsMutation(() => { state.settings.customPauseDurations[target] = secs })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(`✅ "${OWNER_DISPLAY}" pause for ${target} set to ${secs}s.`)
     }
     if (msg.startsWith("!dnd_set")) {
@@ -364,30 +673,32 @@ async function handleCommand(message, user, rawMsg) {
         if (parts.length !== 2) return replyOrLog("⚠️ Format: !dnd_set 23:00 07:00 (IST)")
         const start = require("./util").parseHHMM(parts[0]), end = require("./util").parseHHMM(parts[1])
         if (start === null || end === null) return replyOrLog("⚠️ Times must be HH:MM (24h, IST).")
-        state.settings.dndSchedule = { enabled: true, start: parts[0], end: parts[1] }
-        saveSettings()
+        const saved = runSettingsMutation(() => {
+            state.settings.dndSchedule = { enabled: true, start: parts[0], end: parts[1] }
+        })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(`🌙 Quiet hours set: ${parts[0]}–${parts[1]} IST. Replies paused inside the window; logging continues.`)
     }
     if (msg === "!dnd_off") {
-        state.settings.dndSchedule.enabled = false
-        saveSettings()
+        const saved = runSettingsMutation(() => { state.settings.dndSchedule.enabled = false })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog("☀️ Quiet hours disabled.")
     }
     if (msg === "!debug on" || msg === "!debug off") {
-        state.settings.debug = msg.endsWith("on")
-        saveSettings()
+        const saved = runSettingsMutation(() => { state.settings.debug = msg.endsWith("on") })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(state.settings.debug ? "🐞 Debug mode ON — extra console detail." : "🐞 Debug mode OFF.")
     }
     if (msg === "!dryrun on" || msg === "!dryrun off") {
-        state.settings.dryRun = msg.endsWith("on")
-        saveSettings()
+        const saved = runSettingsMutation(() => { state.settings.dryRun = msg.endsWith("on") })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(state.settings.dryRun ? "🧪 Dry-run mode ON — no replies will actually be sent; decisions logged only." : "🧪 Dry-run mode OFF — live replies active.")
     }
     if (msg === "!quiet on" || msg === "!quiet off") {
         // Quiet mode hides ONLY the per-message decision line in the terminal.
         // Errors, warnings, learning events, HUMAN NEEDED and all file logs stay.
-        state.settings.quiet = msg.endsWith("on")
-        saveSettings()
+        const saved = runSettingsMutation(() => { state.settings.quiet = msg.endsWith("on") })
+        if (!saved.ok) return settingsMutationFailureReply(replyOrLog, saved)
         return replyOrLog(state.settings.quiet ? "🤫 Quiet mode ON — per-message decision lines hidden from the terminal (everything else unchanged)." : "🤫 Quiet mode OFF — per-message decision lines visible again.")
     }
     if (msg === "!digest") {
@@ -395,7 +706,10 @@ async function handleCommand(message, user, rawMsg) {
     }
     if (msg.startsWith("!misses")) {
         const arg = msg.slice(7).trim()
-        if (arg === "clear") { clearMisses(); return replyOrLog("🧹 Miss log cleared.") }
+        if (arg === "clear") {
+            const cleared = clearMisses()
+            return replyOrLog(cleared ? "🧹 Miss log cleared." : "⚠️ Miss log was not cleared. Existing records may remain; check logs/errors.txt.")
+        }
         const n = /^\d+$/.test(arg) ? Math.min(25, Math.max(1, parseInt(arg, 10))) : 5
         const rows = topMisses(n)
         if (rows.length === 0) return replyOrLog("No unanswered questions on record yet.")
@@ -415,7 +729,7 @@ async function handleCommand(message, user, rawMsg) {
             caption = parts.slice(2).join(" ")
         } else {
             try {
-                if (message.hasQuotedMsg) {
+                if (source !== "dashboard" && message && message.hasQuotedMsg) {
                     const quoted = await message.getQuotedMessage()
                     if (quoted) chatId = quoted.from
                 }
@@ -427,7 +741,7 @@ async function handleCommand(message, user, rawMsg) {
         if (!filePath) return replyOrLog("⚠️ No file path given.")
         if (!fs.existsSync(filePath)) return replyOrLog(`⚠️ File not found: ${filePath}`)
         try {
-            await sendMediaFile(state.adminClient, chatId, filePath, caption || undefined)
+            await (deps.sendMediaFile || sendMediaFile)(state.adminClient, chatId, filePath, caption || undefined)
             return replyOrLog(`✅ Sent ${path.basename(filePath)} to ${getNumber(chatId)}.`)
         } catch (e) {
             logError("admin.!sendmedia", "media send failed", e)
@@ -435,45 +749,12 @@ async function handleCommand(message, user, rawMsg) {
         }
     }
     if (msg === "!stats") {
-        const kCount = state.knowledgeCache.length
-        const eCount = state.knowledgeCache.filter(r => r.embedding != null).length
-        const mCount = Object.keys(state.persistentMemory).length
-        const dmCount = deps.convoDB.prepare("SELECT COUNT(*) as c FROM conversations WHERE user NOT LIKE '%@g.us'").get().c
-        const grpCount = deps.convoDB.prepare("SELECT COUNT(*) as c FROM conversations WHERE user LIKE '%@g.us'").get().c
-        const topRows = deps.knowledgeDB.prepare("SELECT message, uses FROM knowledge ORDER BY uses DESC LIMIT 3").all()
-        const topStr = topRows.map(r => `  "${r.message.substring(0, 30)}..." (${r.uses}x)`).join("\n") || "  (none yet)"
-        return replyOrLog(
-            `📊 Bot Stats v${VERSION}\n──────────────────────\n` +
-            `Knowledge entries  : ${kCount}\n` +
-            `Embedded entries   : ${eCount}/${kCount}\n` +
-            `Pending review     : ${deps.reviewQueueCount()}\n` +
-            `Users in memory    : ${mCount}\n` +
-            `Active contexts    : ${state.convoMemory.size}\n` +
-            `DM messages        : ${dmCount}\n` +
-            `Group messages     : ${grpCount}\n` +
-            `LLM calls (session): ${state.llmCallCount}\n` +
-            `Knowledge hits (s) : ${state.knowledgeHitCount}\n` +
-            `Semantic model     : ${state.embedReady ? "✅ ready" : "⏳ loading"}\n` +
-            `LM Studio          : ${state.llmAvailable ? "✅ online" : "⚠️ offline"}\n` +
-            `Learning           : ${state.settings.learning ? "ON ✅" : "OFF ⛔"}\n` +
-            `Blacklisted users  : ${state.settings.blacklist.length}\n` +
-            `Learn-blocked      : ${state.settings.learnBlock.length}\n` +
-            `Whitelisted groups : ${state.settings.groupWhitelist.length}\n` +
-            `Blocked groups     : ${state.settings.groupBlacklist.length}\n` +
-            `DND quiet hours    : ${state.settings.dndSchedule.enabled ? `${state.settings.dndSchedule.start}–${state.settings.dndSchedule.end} IST` : "off"}\n` +
-            `Dry-run            : ${state.settings.dryRun ? "ON 🧪" : "off"}\n` +
-            `Quiet              : ${state.settings.quiet ? "ON 🤫" : "off"}\n` +
-            `Debug              : ${state.settings.debug ? "ON 🐞" : "off"}\n\n` +
-            `Top used entries:\n${topStr}`
-        )
+        return replyOrLog(formatStatsText(collectStats(dbOverrides)))
     }
     if (msg === "!context") {
         let info = "Active conversational contexts:\n"
-        for (const [u, ctx] of state.convoMemory.entries()) {
-            const age = Math.round((Date.now() - ctx.lastActivity) / 1000)
-            const profile = ctx.profile
-            const tone = profile ? profile.tone : "?"
-            info += `• ${getNumber(u)} — ${ctx.messages.length} msgs, ${age}s ago | tone: ${tone}\n`
+        for (const ctx of collectContexts()) {
+            info += `• ${ctx.id} — ${ctx.messages} msgs, ${ctx.age_s}s ago | tone: ${ctx.tone}\n`
         }
         return replyOrLog(info.trim() || "No active contexts.")
     }
@@ -493,21 +774,35 @@ async function handleCommand(message, user, rawMsg) {
                 filtered.push(entry)
             } catch { filtered.push(entry) }
         }
-        state.knowledge.entries = filtered
-        deps.saveKnowledgeJSON(state.knowledge)
-
-        if (toDelete.length > 0) {
-            const delStmt = deps.knowledgeDB.prepare("DELETE FROM knowledge WHERE message = ?")
-            const delTx = deps.knowledgeDB.transaction(() => {
+        const saved = runKnowledgeMutation(filtered, () => {
+            if (toDelete.length > 0) {
+                const delStmt = deps.knowledgeDB.prepare("DELETE FROM knowledge WHERE message = ?")
                 for (const m of toDelete) delStmt.run(m)
-            })
-            delTx()
-            deps.refreshKnowledgeCache()
-        }
+            }
+        })
+        if (!saved.ok) return knowledgeMutationFailureReply(replyOrLog, saved)
 
         return replyOrLog(`✅ Cleaned!\nBefore: ${before}\nAfter: ${filtered.length}\nRemoved: ${removed}`)
     }
     return false
 }
 
-module.exports = { init, handleCommand, setReviewCurrentId }
+async function handleCommand(message, user, rawMsg) {
+    if (!isAdminChannel(user, message)) return false
+    return executeCommand(rawMsg, { source: "chat", message })
+}
+
+async function executeDashboardCommand(rawMsg, dbOverrides) {
+    const msg = String(rawMsg == null ? "" : rawMsg).trim()
+    // Web review actions use real queue IDs through approveRowById/reviewDelete;
+    // they must never share the self-chat's positional review state.
+    if (/^!(?:review|approve|reject)(?:\s|$)/.test(msg)) return { handled: false, replies: [], reply: "" }
+    const replies = []
+    const handled = await executeCommand(msg, { source: "dashboard", replies, dbOverrides: dbOverrides || null })
+    return { handled, replies, reply: replies.join("\n\n") }
+}
+
+module.exports = {
+    init, handleCommand, executeCommand, executeDashboardCommand, setReviewCurrentId,
+    collectStats, formatStatsText, collectContexts, collectHandoffs, approveRowById, rejectRowById
+}

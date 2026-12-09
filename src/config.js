@@ -222,16 +222,68 @@ function loadJSON(filePath, defaultVal) {
    knowledge.json already had one. */
 const BAKED_STATE_FILES = new Set([PATHS.KNOWLEDGE, PATHS.SETTINGS, PATHS.MEMORY])
 
-function saveJSON(filePath, data) {
+function readFileBytes(filePath) {
+    return fs.existsSync(filePath) ? fs.readFileSync(filePath) : null
+}
+function sameFileBytes(a, b) {
+    if (a === null || b === null) return a === b
+    return a.equals(b)
+}
+function restoreFileBytes(filePath, raw) {
+    const tmp = filePath + ".rollback.tmp"
+    try {
+        if (raw === null) {
+            if (fs.existsSync(filePath)) fs.removeSync(filePath)
+        } else {
+            fs.writeFileSync(tmp, raw)
+            fs.moveSync(tmp, filePath, { overwrite: true })
+        }
+        return sameFileBytes(readFileBytes(filePath), raw)
+    } catch {
+        // A move can fail after replacing the file. Verification, not the
+        // thrown error alone, decides whether the old bytes were restored.
+        try { return sameFileBytes(readFileBytes(filePath), raw) } catch { return false }
+    }
+}
+function saveJSONResult(filePath, data) {
+    let previousRaw
+    let candidateRaw
+    try {
+        previousRaw = readFileBytes(filePath)
+        // Serialize completely before touching the destination or its backup.
+        candidateRaw = Buffer.from(JSON.stringify(data, null, 2), "utf8")
+    } catch (e) {
+        logErrorSafe("config.saveJSONResult", `${path.basename(filePath)} save snapshot/serialization failed`, e)
+        return { ok: false, rollbackFailed: false }
+    }
     try {
         if (BAKED_STATE_FILES.has(filePath) && fs.existsSync(filePath)) {
             try { fs.copySync(filePath, filePath + ".bak") } catch (e) { logErrorSafe("config.saveJSON", `${path.basename(filePath)} .bak copy failed`, e, { quiet: true }) }
         }
-        atomicWrite(filePath, JSON.stringify(data, null, 2))
-    } catch (e) { console.error(`⚠️  Failed to save ${filePath}:`, e.message) }
+        atomicWrite(filePath, candidateRaw)
+        return { ok: true, rollbackFailed: false }
+    } catch (e) {
+        let rollbackFailed = false
+        let currentRaw
+        try { currentRaw = readFileBytes(filePath) }
+        catch { rollbackFailed = true }
+        if (!rollbackFailed) {
+            if (sameFileBytes(currentRaw, candidateRaw)) {
+                if (!restoreFileBytes(filePath, previousRaw)) rollbackFailed = true
+            } else if (!sameFileBytes(currentRaw, previousRaw)) {
+                // Do not overwrite unexpected or concurrent content.
+                rollbackFailed = true
+            }
+        }
+        logErrorSafe("config.saveJSONResult", rollbackFailed
+            ? `${path.basename(filePath)} save failed and previous durable bytes could not be proven/restored`
+            : `${path.basename(filePath)} save failed; previous durable bytes are intact`, e)
+        return { ok: false, rollbackFailed }
+    }
 }
-
-function saveSettings() { saveJSON(PATHS.SETTINGS, state.settings) }
+function saveJSON(filePath, data) { return saveJSONResult(filePath, data).ok }
+function saveSettingsResult() { return saveJSONResult(PATHS.SETTINGS, state.settings) }
+function saveSettings() { return saveSettingsResult().ok }
 
 /* Async atomic write for the 30s flush timer — never blocks the event
    loop while a message is being answered. Same tmp+rename safety as saveJSON. */
@@ -505,7 +557,7 @@ module.exports = {
     CONTACT_NAME_TTL_MS, MEDIA_RETENTION_DAYS, CHAT_MEMORY_USER_TTL_DAYS, HANDOFF_WINDOW_MS,
     PATHS, TRUSTED_DOMAINS, INTENT_WEIGHTS,
     HN_CONFIG, HUMAN_NEEDED_PATTERNS,
-    loadJSON, saveJSON, saveJSONAsync, saveSettings,
+    loadJSON, saveJSON, saveJSONResult, saveJSONAsync, saveSettings, saveSettingsResult,
     drainStateFileNotices,
     backupKnowledgeNow, startupProtectKnowledge
 }

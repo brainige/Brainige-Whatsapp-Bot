@@ -17,6 +17,7 @@ const state = require("./state")
 const { sleep } = require("./util")
 const { notifyAdmin, notifyAdminBatched } = require("./notify")
 const { logError } = require("./logging")
+const { publish } = require("./eventBus")
 
 const URL_CACHE_MAX = 500
 const vtBucket = state.vtBucket
@@ -197,7 +198,12 @@ async function getContactName(jid) {
 }
 
 function appendLinkLedger(entry) {
-    try { fs.appendFileSync(PATHS.LINKS_LEDGER, JSON.stringify(entry) + "\n") } catch (e) { logError("security.appendLinkLedger", "links.jsonl append failed", e) }
+    try {
+        const line = JSON.stringify(entry)
+        const sourceOffset = fs.existsSync(PATHS.LINKS_LEDGER) ? fs.statSync(PATHS.LINKS_LEDGER).size : 0
+        fs.appendFileSync(PATHS.LINKS_LEDGER, line + "\n")
+        publish("vt", { ...entry, sourceOffset, line })
+    } catch (e) { logError("security.appendLinkLedger", "links.jsonl append failed", e) }
 }
 
 function buildLinkEntry(url, jid, contactName, chatType, chatName, verdict) {

@@ -9,6 +9,8 @@ import MessagesPage from './pages/MessagesPage.jsx'
 import AdminPage from './pages/AdminPage.jsx'
 import ReviewPage from './pages/ReviewPage.jsx'
 import { NotFoundPage } from './pages/PlaceholderPage.jsx'
+import LoginPage from './pages/LoginPage.jsx'
+import { DashboardProvider, useDashboard } from './components/DashboardContext.jsx'
 import { NAV_ITEMS } from './data/demoData.mjs'
 import { normalizeHash } from './data/demoLogic.mjs'
 
@@ -24,11 +26,16 @@ function useReducedMotion() {
 }
 
 export default function App() {
+  return <DashboardProvider><DashboardApp /></DashboardProvider>
+}
+
+function DashboardApp() {
+  const { authState, connection, logout } = useDashboard()
   const [route, setRoute] = useState(() => normalizeHash(window.location.hash))
   const previousRouteRef = useRef(route.id)
   const reduced = useReducedMotion()
   const [paused, setPaused] = useState(() => {
-    try { return window.localStorage.getItem('brainige-demo-motion-paused') === 'true' } catch { return false }
+    try { return window.localStorage.getItem('brainige-motion-paused') === 'true' } catch { return false }
   })
 
   useEffect(() => {
@@ -39,16 +46,20 @@ export default function App() {
 
   useEffect(() => {
     const item = NAV_ITEMS.find((entry) => entry.id === route.id)
-    document.title = `${item ? item.title : 'Page not found'} | Brainige Dashboard`
-    if (previousRouteRef.current !== route.id) {
+    document.title = authState === 'ready'
+      ? `${item ? item.title : 'Page not found'} | Brainige Dashboard`
+      : 'Connect | Brainige Dashboard'
+    if (authState === 'ready' && previousRouteRef.current !== route.id) {
       previousRouteRef.current = route.id
       document.getElementById('main-content')?.focus({ preventScroll: true })
     }
-  }, [route.id])
+  }, [route.id, authState])
 
   useEffect(() => {
-    try { window.localStorage.setItem('brainige-demo-motion-paused', String(paused)) } catch { /* preference storage is optional */ }
+    try { window.localStorage.setItem('brainige-motion-paused', String(paused)) } catch { /* preference storage is optional */ }
   }, [paused])
+
+  if (authState !== 'ready') return <LoginPage />
 
   let page
   if (route.id === 'status') page = <StatusPage />
@@ -61,7 +72,7 @@ export default function App() {
   const announcement = route.id === 'not-found' ? 'Page not found' : `${NAV_ITEMS.find((item) => item.id === route.id)?.title} page`
 
   return (
-    <AppShell routeId={route.id} paused={paused} reduced={reduced} onToggleMotion={() => setPaused((value) => !value)}>
+    <AppShell routeId={route.id} paused={paused} reduced={reduced} connection={connection} onLogout={() => logout('')} onToggleMotion={() => setPaused((value) => !value)}>
       <SmoothScroll routeId={route.id} reduced={reduced} />
       <RouteField live={route.id === 'status'} paused={paused || reduced} />
       <p className="visually-hidden" aria-live="polite" aria-atomic="true">{announcement}</p>

@@ -69,54 +69,106 @@ const CONTENT_TYPES = {
 }
 
 function startStaticServer(root) {
-  if (!existsSync(root)) {
-    throw new Error(`Dashboard build not found at ${root}. Run "npm run build:dashboard" first.`)
+  if (!existsSync(root)) throw new Error(`Dashboard build not found at ${root}. Run "npm run build:dashboard" first.`)
+  const streams = new Set()
+  const tickets = new Set()
+  let ticketCounter = 0
+  let heldLog = null
+  const logRows = Object.fromEntries(['errors', 'errors-old', 'admin', 'human-needed', 'misses'].map((fileId) => [fileId,
+    Array.from({ length: fileId === 'errors' ? 40 : 4 }, (_, index) => ({
+      id: `${fileId}-offset-${index}`, fileId, time: `2026-12-07T10:${String(index).padStart(2, '0')}:00Z`,
+      level: index % 4 === 0 ? 'ERROR' : 'INFO', message: `${fileId} performance row ${index} ${'wrap '.repeat(12)}`,
+    })),
+  ]))
+  const chats = [
+    { id: 'chat-dm', kind: 'dm', name: 'DM · Performance', preview: 'Owner note', time: '2026-12-07T09:02:00Z', timestamp: 2, direction: 'you', messageCount: 3 },
+    { id: 'chat-group', kind: 'group', name: 'Group · Performance', preview: 'Group note', time: '2026-12-07T10:02:00Z', timestamp: 1, direction: 'you', messageCount: 3 },
+  ]
+  const messages = [
+    { id: 'them', direction: 'them', time: '2026-12-07T09:00:00Z', body: 'Question', media: null, replyTo: null },
+    { id: 'bot', direction: 'bot', time: '2026-12-07T09:01:00Z', body: 'Answer', media: null, replyTo: null },
+    { id: 'you', direction: 'you', time: '2026-12-07T09:02:00Z', body: 'Owner note', media: null, replyTo: null },
+  ]
+  const sendJson = (response, status, payload) => {
+    const body = JSON.stringify(payload)
+    response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' })
+    response.end(body)
   }
   const server = createServer(async (request, response) => {
     try {
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
-        response.writeHead(405, { allow: 'GET, HEAD' })
-        response.end()
-        return
-      }
       const requestUrl = new URL(request.url, 'http://127.0.0.1')
-      const resolved = path.resolve(root, `.${decodeURIComponent(requestUrl.pathname)}`)
-      if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-        response.writeHead(403)
-        response.end()
+      const pathname = requestUrl.pathname
+      if (pathname === '/events') {
+        const ticket = requestUrl.searchParams.get('ticket')
+        if (!tickets.delete(ticket)) { sendJson(response, 401, { ok: false, error: 'unauthorized' }); return }
+        response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' })
+        response.flushHeaders(); response.write('retry: 1000\n\n'); streams.add(response)
+        response.on('close', () => streams.delete(response))
         return
       }
-      let filePath = resolved
-      let info = await stat(filePath).catch(() => null)
-      if (!info) {
-        response.writeHead(404)
-        response.end()
-        return
-      }
-      if (info.isDirectory()) {
-        filePath = path.join(filePath, 'index.html')
-        info = await stat(filePath).catch(() => null)
-        if (!info) {
-          response.writeHead(404)
-          response.end()
+      const isApi = pathname === '/health' || pathname === '/stats' || pathname === '/misses' || pathname === '/review'
+        || pathname === '/logs' || pathname === '/vt' || pathname === '/chats' || pathname.startsWith('/chats/') || pathname === '/events/ticket'
+      if (isApi) {
+        if (request.headers.authorization !== 'Bearer performance-test-token') { sendJson(response, 401, { ok: false, error: 'unauthorized' }); return }
+        if (pathname === '/logs' && heldLog) { const gate = heldLog; heldLog = null; await gate.promise }
+        if (pathname === '/health') { sendJson(response, 200, { ok: true, service: 'dashboard', uptime_s: 42 }); return }
+        if (pathname === '/stats') {
+          sendJson(response, 200, {
+            ok: true,
+            stats: { knowledge_entries: 12, embedded_entries: 10, pending_review: 1, users_in_memory: 2, active_contexts: 1, dm_messages: 20, group_messages: 4, llm_calls: 2, knowledge_hits: 8, semantic_ready: true, llm_available: true, learning: true, blacklisted_users: 0, learn_blocked: 0, whitelisted_groups: 1, blocked_groups: 0, dnd: { enabled: false }, dry_run: false, quiet: false, debug: false, globally_paused: false, top_used: [] },
+            digest_text: 'Performance digest', contexts: [], handoffs: [], lists: {}, client: { connected: true, ever_ready: true, active: true }, server_time: '2026-12-07T10:00:00Z',
+          })
+          return
+        }
+        if (pathname === '/misses') { sendJson(response, 200, { ok: true, rows: [], count: 0, limit: 10 }); return }
+        if (pathname === '/review') { sendJson(response, 200, { ok: true, pending: [{ id: 1, question: 'Performance review', answer: 'Full answer', context: 'Context', source: 'Performance', createdAt: '2026-12-07T10:00:00Z' }], count: 1, next_id: 1, limit: 100, next_cursor: null, has_more: false }); return }
+        if (pathname === '/logs') {
+          const fileId = { 'errors.txt': 'errors', 'errors.old.txt': 'errors-old', 'admin.txt': 'admin', 'human_needed.txt': 'human-needed', 'misses.txt': 'misses' }[requestUrl.searchParams.get('file')]
+          sendJson(response, 200, { ok: true, fileId, rows: logRows[fileId] || [], count: (logRows[fileId] || []).length })
+          return
+        }
+        if (pathname === '/vt') { sendJson(response, 200, { ok: true, rows: [], count: 0 }); return }
+        if (pathname === '/chats') { sendJson(response, 200, { ok: true, rows: chats.map((row) => ({ ...row, messages: [], historyLoaded: false })) }); return }
+        if (pathname.startsWith('/chats/')) {
+          const shell = chats.find((row) => row.id === decodeURIComponent(pathname.slice(7)))
+          if (!shell) { sendJson(response, 404, { ok: false, error: 'not_found' }); return }
+          sendJson(response, 200, { ok: true, conversation: { ...shell, messages, historyLoaded: true } })
+          return
+        }
+        if (pathname === '/events/ticket') {
+          ticketCounter += 1
+          const ticket = `performance-ticket-${ticketCounter}`
+          tickets.add(ticket)
+          sendJson(response, 200, { ok: true, ticket, expires_in: 15 })
           return
         }
       }
+      if (request.method !== 'GET' && request.method !== 'HEAD') { sendJson(response, 405, { ok: false, error: 'method_not_allowed' }); return }
+      const resolved = path.resolve(root, `.${decodeURIComponent(pathname)}`)
+      if (resolved !== root && !resolved.startsWith(root + path.sep)) { response.writeHead(403); response.end(); return }
+      let filePath = resolved
+      let info = await stat(filePath).catch(() => null)
+      if (info?.isDirectory()) { filePath = path.join(filePath, 'index.html'); info = await stat(filePath).catch(() => null) }
+      if (!info) { response.writeHead(404); response.end(); return }
       const body = await readFile(filePath)
-      response.writeHead(200, {
-        'content-type': CONTENT_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream',
-        'content-length': body.length,
-        'cache-control': 'no-store',
-      })
+      response.writeHead(200, { 'content-type': CONTENT_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream', 'content-length': body.length, 'cache-control': 'no-store' })
       response.end(request.method === 'HEAD' ? undefined : body)
     } catch (error) {
-      response.writeHead(500)
-      response.end(String(error?.message ?? error))
+      sendJson(response, 500, { ok: false, error: String(error?.message ?? error) })
     }
   })
   return new Promise((resolve, reject) => {
     server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+    server.listen(0, '127.0.0.1', () => resolve({
+      server, port: server.address().port, streams,
+      broadcast(type, payload) { for (const stream of streams) stream.write(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`) },
+      holdNextLog() {
+        const gate = {}
+        gate.promise = new Promise((resolveGate) => { gate.release = resolveGate })
+        heldLog = gate
+        return gate
+      },
+    }))
   })
 }
 
@@ -562,7 +614,8 @@ async function main() {
   }
   const executablePath = resolveChromeExecutable()
   if (!executablePath) throw new Error('No local Chrome executable found for puppeteer.')
-  const { server, port } = await startStaticServer(distDir)
+  const mockApi = await startStaticServer(distDir)
+  const { server, port } = mockApi
   origin = `http://127.0.0.1:${port}`
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   try {
@@ -604,7 +657,14 @@ async function main() {
       await page.setViewport({ ...viewport, deviceScaleFactor: viewport.deviceScaleFactor ?? 1 })
       return { context, page }
     }
-    const gotoRoute = (page, route) => page.goto(`${origin}/#/${route}`, { waitUntil: 'networkidle0' })
+    const gotoRoute = async (page, route) => {
+      await page.goto(`${origin}/#/${route}`, { waitUntil: 'domcontentloaded' })
+      if (await page.$('.login-form')) {
+        await page.type('#dashboard-token', 'performance-test-token')
+        await page.click('.login-form button[type="submit"]')
+      }
+      await page.waitForSelector('.app-shell', WAIT_OPTIONS)
+    }
     const waitForLiveField = (page) => page.waitForFunction(() => {
       const host = document.querySelector('.route-field')
       return Boolean(host?.classList.contains('is-live'))
@@ -1045,11 +1105,7 @@ async function main() {
       try {
         await gotoRoute(page, 'console')
         await page.waitForFunction(() => Boolean(document.querySelector('.log-list')), WAIT_OPTIONS)
-        // A short console page does not scroll; grow the log list so the
-        // window itself is scrollable (Lenis smooths the window, not the list).
-        const addButton = await page.$('.tail-actions .button--quiet:nth-of-type(2)')
-        for (let index = 0; index < 26; index += 1) await addButton.click()
-        await sleep(200)
+        // The live log and VT workspaces make the window genuinely scrollable.
         const scrollRange = await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)
         assert.ok(scrollRange > 100, `console page is not scrollable: ${scrollRange}px`)
         await sleep(200)
@@ -1100,9 +1156,6 @@ async function main() {
       try {
         await gotoRoute(page, 'console')
         await page.waitForFunction(() => Boolean(document.querySelector('.log-list')), WAIT_OPTIONS)
-        const addButton = await page.$('.tail-actions .button--quiet:nth-of-type(2)')
-        for (let index = 0; index < 26; index += 1) await addButton.click()
-        await sleep(200)
         const overflow = await page.evaluate(() => {
           const list = document.querySelector('.log-list')
           return list.scrollHeight - list.clientHeight
@@ -1207,7 +1260,8 @@ async function main() {
           window.__scrollStart()
         })
         const skeletonSampled = page.evaluate((ms) => window.__perf.sample(ms), 1400)
-        await page.select('.preview-state-field select', 'loading')
+        const logGate = mockApi.holdNextLog()
+        await page.click('#log-tab-admin')
         await page.waitForFunction(() => Boolean(document.querySelector('.data-skeleton')), WAIT_OPTIONS)
         const skeleton = await page.evaluate(() => {
           return [...document.querySelectorAll('.data-skeleton span')].map((span) => {
@@ -1242,15 +1296,14 @@ async function main() {
           }
         })
         assert.equal(finished.running, 0, `${finished.running} of ${finished.total} skeleton rows still running`)
-        await page.select('.preview-state-field select', 'ready')
+        logGate.release()
         await page.waitForFunction(() => Boolean(document.querySelector('.log-list')), WAIT_OPTIONS)
-        const addButton = await page.$('.tail-actions .button--quiet:nth-of-type(2)')
         await page.evaluate(() => {
           window.__perf.reset()
           window.__scrollStart()
         })
         const rowSampled = page.evaluate((ms) => window.__perf.sample(ms), 700)
-        await addButton.click()
+        mockApi.broadcast('log:admin', { id: 'performance-live-row', fileId: 'admin', time: '2026-12-07T11:00:00Z', level: 'INFO', message: 'Real SSE row arrival' })
         await page.waitForFunction(() => Boolean(document.querySelector('.log-row.is-new')), WAIT_OPTIONS)
         const arrival = await page.evaluate(() => {
           const row = document.querySelector('.log-row.is-new')
@@ -1470,6 +1523,7 @@ async function main() {
     await runChecks()
   } finally {
     await browser?.close().catch(() => {})
+    for (const stream of mockApi.streams) stream.end()
     await new Promise((resolve) => server.close(() => resolve()))
   }
 }

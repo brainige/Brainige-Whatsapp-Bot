@@ -79,7 +79,8 @@ function main() {
     check("topMisses(2) returns the two most-missed", top2.length === 2 && top2[0].count === 3 && top2[1].count === 2)
 
     console.log("\n── 5. clearMisses + missing file ──")
-    clearMisses()
+    const cleared = clearMisses()
+    check("clearMisses returns confirmed success", cleared === true)
     check("file gone after clearMisses", !fs.existsSync(MISSES_LOG))
     check("topMisses on a missing file is []", Array.isArray(topMisses(10)) && topMisses(10).length === 0)
 

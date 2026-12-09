@@ -6,8 +6,19 @@ const path = require("path")
 
 const { PATHS } = require("./config")
 const { getNumber } = require("./util")
+const { publish } = require("./eventBus")
 
 const LOG_AGE_CAP_MS = 6 * 30 * 24 * 60 * 60 * 1000 // ~6 months
+let dashboardSecretProvider = () => ""
+function setDashboardSecretProvider(provider) {
+    dashboardSecretProvider = typeof provider === "function" ? provider : () => ""
+}
+function redactDashboardSecret(value) {
+    const text = String(value == null ? "" : value)
+    let secret = ""
+    try { secret = String(dashboardSecretProvider() || "") } catch { }
+    return secret ? text.split(secret).join("[redacted]") : text
+}
 
 /* S6 fix: one logged line = ONE record. Newlines inside a message become a
    visible ⏎ marker so a message can't forge extra lines in the owner's logs
@@ -29,6 +40,12 @@ function getLogFilePath(jid, folderName) {
     return path.join(logDirFor(jid), `${base}.txt`)
 }
 
+function appendLine(file, line) {
+    const sourceOffset = fs.existsSync(file) ? fs.statSync(file).size : 0
+    fs.appendFileSync(file, line + "\n")
+    return sourceOffset
+}
+
 function writeToLog(jid, direction, msg, mediaNote, folderName, replyTo) {
     const file = getLogFilePath(jid, folderName)
     const ts = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
@@ -39,7 +56,14 @@ function writeToLog(jid, direction, msg, mediaNote, folderName, replyTo) {
     let line = `${ts}  ${label}  ${flattenLog(msg)}`
     if (replyTo) line += `   [↩ replying to: ${flattenLog(replyTo)}]`
     if (mediaNote) line += `   [MEDIA: ${flattenLog(mediaNote)}]`
-    try { fs.appendFileSync(file, line + "\n") } catch (e) { logError("logging.writeToLog", "chat log append failed", e) }
+    let sourceOffset = null
+    try { sourceOffset = appendLine(file, line) } catch (e) { logError("logging.writeToLog", "chat log append failed", e) }
+    if (sourceOffset !== null) publish("chat", {
+        id: require("crypto").randomUUID(), jid, direction,
+        msg: String(msg == null ? "" : msg), mediaNote: mediaNote || null,
+        replyTo: replyTo || null, ts: new Date().toISOString(),
+        fileName: path.basename(file), sourceOffset, line
+    })
     trimLogIfOld(file)
 }
 
@@ -73,7 +97,9 @@ function logHumanNeeded(jid, rawMsg, reason) {
     const ts = new Date().toISOString()
     const num = getNumber(jid)
     const line = `${ts}  |  FROM: ${num}  |  REASON: ${flattenLog(reason)}  |  MSG: ${flattenLog(rawMsg)}`
-    try { fs.appendFileSync(PATHS.LOG_HN, line + "\n") } catch (e) { logError("logging.logHumanNeeded", "human-needed log append failed", e) }
+    let sourceOffset = null
+    try { sourceOffset = appendLine(PATHS.LOG_HN, line) } catch (e) { logError("logging.logHumanNeeded", "human-needed log append failed", e) }
+    if (sourceOffset !== null) publish("log:human-needed", { line, ts: new Date().toISOString(), fileName: "human_needed.txt", sourceOffset })
     console.log(`⚠️  HUMAN NEEDED [${num}]: ${flattenLog(rawMsg).substring(0, 80)}`)
 }
 
@@ -91,13 +117,18 @@ function logMiss(jid, text, reason) {
        spaces so a multi-line question can't fake extra records. */
     const flat = String(text == null ? "" : text).replace(/\s*[\r\n]+\s*/g, " ").trim()
     const line = `${ts}  |  FROM: ${num}  |  REASON: ${reason}  |  MSG: ${flat}`
-    try { fs.appendFileSync(MISSES_LOG, line + "\n") } catch (e) { logError("logging.logMiss", "miss log append failed", e) }
+    let sourceOffset = null
+    try { sourceOffset = appendLine(MISSES_LOG, line) } catch (e) { logError("logging.logMiss", "miss log append failed", e) }
+    if (sourceOffset !== null) publish("log:misses", { line, ts: new Date().toISOString(), fileName: "misses.txt", sourceOffset })
     trimLogIfOld(MISSES_LOG)
 }
 
 function logAdminActivity(text) {
     const ts = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
-    try { fs.appendFileSync(PATHS.LOG_ADMIN, `${ts}  ${flattenLog(text)}\n`) } catch (e) { logError("logging.logAdminActivity", "admin log append failed", e) }
+    const line = `${ts}  ${flattenLog(redactDashboardSecret(text))}`
+    let sourceOffset = null
+    try { sourceOffset = appendLine(PATHS.LOG_ADMIN, line) } catch (e) { logError("logging.logAdminActivity", "admin log append failed", e) }
+    if (sourceOffset !== null) publish("log:admin", { line, ts: new Date().toISOString(), fileName: "admin.txt", sourceOffset })
 }
 
 /* ── logError — no failure is ever silent ─────────────────────
@@ -118,7 +149,8 @@ function writeErrorLine(line) {
         if (fs.existsSync(PATHS.LOG_ERRORS) && fs.statSync(PATHS.LOG_ERRORS).size > ERR_ROTATE_BYTES) {
             fs.moveSync(PATHS.LOG_ERRORS, PATHS.LOG_ERRORS.replace(/\.txt$/, ".old.txt"), { overwrite: true })
         }
-        fs.appendFileSync(PATHS.LOG_ERRORS, line + "\n")
+        const sourceOffset = appendLine(PATHS.LOG_ERRORS, line)
+        publish("log:errors", { line, ts: new Date().toISOString(), fileName: "errors.txt", sourceOffset })
     } catch (e) {
         try { console.warn("error-log write failed:", e && e.message) } catch { }
     }
@@ -153,5 +185,5 @@ module.exports = {
     LOG_AGE_CAP_MS, logDirFor, getLogFilePath, writeToLog,
     logIncoming, logBotReply, logOutgoing, trimLogIfOld,
     logHumanNeeded, logAdminActivity, logError,
-    MISSES_LOG, logMiss
+    MISSES_LOG, logMiss, setDashboardSecretProvider, redactDashboardSecret
 }

@@ -8,17 +8,23 @@ These changes will ship as **6.6.0** after the web dashboard is complete.
 
 ### Added
 
-- Added a local dashboard server in `src/dashboard.js`. It runs inside the bot process and binds only to `127.0.0.1`.
-- Added Bearer authentication to every dashboard route. Missing or incorrect credentials return the same bare `401` response.
-- Added fail-closed dashboard startup for missing tokens and busy ports. The bot continues running if the dashboard cannot start.
-- Added bounded dashboard shutdown. Active requests receive a short grace period before remaining connections are closed.
-- Added real-socket dashboard tests for authentication, loopback binding, shutdown, busy ports, and token leaks.
-- Added a React and Vite dashboard demo with Status, Console, Messages, Admin, and Review screens. It uses synthetic data and makes no requests to outside hosts.
-- Added local dashboard fonts and Lenis scrolling, with reduced-motion controls and native nested scrolling.
-- Added frontend helper and production-browser tests for dashboard controls, layouts, keyboard flows, dialogs, and local-only requests.
+- Added a live local dashboard in `src/dashboard.js`, running inside the bot process and binding only to `127.0.0.1`.
+- Added a public login shell with Bearer-protected health, data, mutation, and SSE-ticket routes. Tokens stay in `sessionStorage` and out of URLs.
+- Added single-use, 15-second SSE tickets, typed live events, heartbeats, reconnect resyncs, and bounded shutdown.
+- Added live Status and Console views, plus Messages, Admin, or Review screens backed by read-only database connections and local log files.
+- Added all 32 non-review admin forms through the existing command executor, plus single and batch review actions using real queue IDs.
+- Added a shared in-process event bus for chat and log updates, plus VirusTotal, review, or stats events. Frontend assets are bundled locally with no external runtime requests.
+- Added full-stack browser coverage for the real production server, including writes to isolated knowledge, settings, review, log, and VirusTotal stores.
 
 ### Fixed
 
+- Fixed false learning success after a failed `knowledge.json` write. Commit and review approval now roll back handled failures and retain the pending row for a safe retry.
+- Fixed false success after failed settings writes. Admin list, mode, DND, and pause mutations now restore runtime state and exact prior file bytes on handled failures.
+- Fixed incomplete conversation backups by using SQLite's online backup API and publishing only complete three-file backup folders.
+- Fixed false `Miss log cleared` replies after a failed deletion. Clearing now requires the file to be absent and logs failures.
+- Fixed logout handling when browser storage removal fails. The client tries an empty-value fallback and warns when the token cannot be cleared.
+- Fixed test-only miss-log pollution by snapshotting and restoring the log in the core and language suites.
+- Fixed browser-test timing for login/logout flows and authentication errors.
 - Fixed the dashboard shutdown test to cover idle keep-alive sockets and stuck requests separately.
 - Fixed the VirusTotal spacing test to read the limiter schedule instead of unreliable wall-clock gaps.
 - Fixed unsafe media extensions so downloaded files stay inside the correct chat folder.
@@ -41,6 +47,11 @@ These changes will ship as **6.6.0** after the web dashboard is complete.
 - Removed sensitive request details from fatal error output.
 - Tightened system-prompt rules so user text cannot become instructions, commands, or role changes.
 
+### Testing
+
+- Expanded the full chain to **941 checks plus a boot test**, including real full-stack browser coverage and isolated fault injection for storage failures.
+- Added 18 separate dashboard performance checks for frame cadence, animation bounds, reduced motion, and browser errors.
+
 ## [6.5.0] - 2026-10-26
 
 Version 6.5.0 moved the existing single-file bot into modules and added regression coverage. Most features below already existed in the single-file version.
@@ -49,12 +60,12 @@ Version 6.5.0 moved the existing single-file bot into modules and added regressi
 
 - Added a modular layout built around `bot.js` as the entry point.
 - Added hybrid knowledge search using word overlap and `all-MiniLM-L6-v2` embeddings.
-- Added English, Bengali, and Hindi replies, including greetings, apologies, and unknown-answer fallbacks.
+- Added English, Bengali, or Hindi replies, including greetings, apologies, or unknown-answer fallbacks.
 - Added local LLM fallback through LM Studio. Replies use Qwen3-1.7B by default and are capped at three sentences.
 - Added a human review queue with `!review`, `!approve`, and `!reject`. LLM-generated pairs require owner approval before entering the knowledge base.
 - Added numbered review batches with `!review 5`, `!approve 1-3`, `!reject 1-3`, and lists such as `1,3`.
 - Added a miss log and the `!misses` command, sorted by question frequency.
-- Added `!sendmedia` for price lists, catalogs, and stickers, with the same 20 MB cap and logging as incoming media.
+- Added `!sendmedia` for price lists, catalogs, or stickers, with the same 20 MB cap and logging as incoming media.
 - Added owner handoff for 30 minutes after an owner phone reply. Logging and learning continue during the pause.
 - Added configurable identity through `BRAND_NAME`, `OWNER_DISPLAY`, `OWNER_DISPLAY_BN`, `OWNER_DISPLAY_HI`, and `PAUSE_NAMES`.
 - Added name-triggered pauses for direct customer chats.

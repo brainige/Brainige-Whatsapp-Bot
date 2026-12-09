@@ -34,18 +34,56 @@ function drainStartupNotices() { const out = pendingStartupNotices; pendingStart
 function init(deps) { notifyAdmin = deps.notifyAdmin || notifyAdmin; notifyAdminBatched = deps.notifyAdminBatched || notifyAdminBatched }
 
 /* ── knowledge.json save (special pretty format preserved) ── */
+function serializeKnowledgeJSON(data) {
+    const lines = data.entries.map(e => JSON.stringify(e)).join("," + String.fromCharCode(10))
+    return ["{", "\"entries\":[", lines, "]", "}"].join(String.fromCharCode(10))
+}
+function knowledgeBytes() {
+    const fs = require("fs-extra")
+    return fs.existsSync(PATHS.KNOWLEDGE) ? fs.readFileSync(PATHS.KNOWLEDGE, "utf8") : null
+}
+function restoreKnowledgeBytes(raw) {
+    const fs = require("fs-extra")
+    const tmp = PATHS.KNOWLEDGE + ".rollback.tmp"
+    try {
+        if (raw === null) {
+            if (fs.existsSync(PATHS.KNOWLEDGE)) fs.removeSync(PATHS.KNOWLEDGE)
+        } else {
+            fs.writeFileSync(tmp, raw)
+            fs.moveSync(tmp, PATHS.KNOWLEDGE, { overwrite: true })
+        }
+        refreshKnowledgeStamp()
+        return true
+    } catch (e) {
+        // A rename can report an error after replacing the file. Accept the
+        // rollback only when the main file is byte-identical to the old source.
+        try {
+            if (knowledgeBytes() === raw) {
+                refreshKnowledgeStamp()
+                return true
+            }
+        } catch { }
+        knowledgeStamp = null
+        logError("knowledge.restoreKnowledgeBytes", "knowledge.json rollback failed — recovery required", e)
+        return false
+    }
+}
 function saveKnowledgeJSON(data) {
     try {
-        const lines = data.entries.map(e => JSON.stringify(e)).join(",\n")
         const fs = require("fs-extra")
         const tmp = PATHS.KNOWLEDGE + ".tmp"
         if (fs.existsSync(PATHS.KNOWLEDGE)) {
             try { fs.copySync(PATHS.KNOWLEDGE, PATHS.KNOWLEDGE + ".bak") } catch (e) { logError("knowledge.saveKnowledgeJSON", "knowledge.json .bak copy failed", e, { quiet: true }) }
         }
-        fs.writeFileSync(tmp, `{\n"entries":[\n${lines}\n]\n}`)
+        fs.writeFileSync(tmp, serializeKnowledgeJSON(data))
         fs.moveSync(tmp, PATHS.KNOWLEDGE, { overwrite: true })
         refreshKnowledgeStamp()   // reconnect rebuilds only if the file changed on disk since
-    } catch (e) { console.error("⚠️  Failed to save knowledge.json:", e.message) }
+        return true
+    } catch (e) {
+        logError("knowledge.saveKnowledgeJSON", "knowledge.json durable save failed", e)
+        console.error("⚠️  Failed to save knowledge.json:", e.message)
+        return false
+    }
 }
 
 /* A fingerprint of knowledge.json on disk, so a reconnect only rebuilds
@@ -552,49 +590,96 @@ async function passesAllQualityGates(q, a) {
     return true
 }
 
-// Commit a pair to knowledge.db + knowledge.json + caches.
-async function commitKnowledge(q, a) {
+// Commit a pair to knowledge.db + knowledge.json + caches. The detailed
+// result lets review approval distinguish a duplicate from a storage failure;
+// the boolean wrapper below keeps every legacy caller unchanged.
+async function commitKnowledgeResult(q, a) {
     const cleanedQ = canonicalize(q)
     const normQ = normalize(cleanedQ).substring(0, 300)
     const finalA = a.trim().substring(0, 500)
     const vector = buildVector(normQ)
     const emb = await getEmbedding(normQ)
     const embBuf = emb ? embeddingToBuffer(emb) : null
+    const previousEntries = state.knowledge.entries
+    const candidateEntries = [...previousEntries, { message: normQ, reply: finalA }]
+    const candidateData = { ...state.knowledge, entries: candidateEntries }
+    const candidateRaw = serializeKnowledgeJSON(candidateData)
+    let previousRaw
+    try { previousRaw = knowledgeBytes() }
+    catch (e) {
+        logError("knowledge.commitKnowledgeResult", "could not snapshot knowledge.json before commit", e)
+        return { ok: false, reason: "persistence", rollbackFailed: false }
+    }
 
+    let saveAttempted = false
+    let newRow = null
+    let result
     try {
         const stmt = knowledgeDB.prepare(
             "INSERT OR IGNORE INTO knowledge(message, reply, vector, embedding) VALUES(?, ?, ?, ?)"
         )
-        const info = stmt.run(normQ, finalA, JSON.stringify(vector), embBuf)
-        if (info.changes === 0) return false
-
-        // Stash this new embedding so the next rebuild reuses it.
-        // The flush is debounced (30s timer + shutdown) — no more
-        // synchronous full-file write on every learned entry.
-        if (emb) { setCachedEmbedding(normQ, emb) }
-
-        // Entries are stored as clean {message, reply} pairs:
-        // entries are stored as clean {message, reply} pairs. The machine
-        // "vector" field is dropped — it is fully rebuilt from the question
-        // text on every boot, and it made the hand-edited file ugly and huge.
-        state.knowledge.entries.push({ message: normQ, reply: finalA })
-        saveKnowledgeJSON(state.knowledge)
-
-        const newRow = knowledgeDB.prepare("SELECT id, message, reply, vector, embedding, uses FROM knowledge WHERE message = ?").get(normQ)
-        if (newRow) {
-            primeCacheRow(newRow)          // tokens precomputed once
-            indexKnowledgeRow(newRow)      // word-index stays live for freshly learned entries
-            state.knowledgeCache.push(newRow)
-            state.normalizedMsgIndex.add(normQ)
-            state.knowledgeCacheById.set(newRow.id, newRow)
-        }
-
-        console.log(`✅ LEARNED: "${normQ.substring(0, 40)}" → "${finalA.substring(0, 40)}"`)
-        return true
+        const commitTx = knowledgeDB.transaction(() => {
+            const info = stmt.run(normQ, finalA, JSON.stringify(vector), embBuf)
+            if (info.changes === 0) return { ok: false, reason: "duplicate" }
+            newRow = knowledgeDB.prepare("SELECT id, message, reply, vector, embedding, uses FROM knowledge WHERE message = ?").get(normQ)
+            if (!newRow) throw new Error("inserted knowledge row could not be read back")
+            saveAttempted = true
+            // Throwing here is required: returning a failure object would let
+            // better-sqlite3 commit the inserted row instead of rolling it back.
+            if (!saveKnowledgeJSON(candidateData)) throw new Error("knowledge.json durable save failed")
+            return { ok: true }
+        })
+        result = commitTx()
     } catch (e) {
-        console.error("⚠️  Learn insert error:", e.message)
-        return false
+        let rollbackFailed = false
+        if (saveAttempted) {
+            let currentRaw
+            try { currentRaw = knowledgeBytes() }
+            catch { rollbackFailed = true }
+            if (!rollbackFailed) {
+                if (currentRaw === candidateRaw) {
+                    // Restore only our own candidate. A different current file
+                    // may be a concurrent human edit and must not be overwritten.
+                    if (!restoreKnowledgeBytes(previousRaw)) rollbackFailed = true
+                } else if (currentRaw !== previousRaw) {
+                    rollbackFailed = true
+                }
+            }
+        }
+        if (rollbackFailed) knowledgeStamp = null
+        logError("knowledge.commitKnowledgeResult", rollbackFailed
+            ? "commit failed and knowledge.json rollback needs owner recovery"
+            : "commit failed; database transaction rolled back", e)
+        return { ok: false, reason: rollbackFailed ? "recovery_required" : "persistence", rollbackFailed }
     }
+    if (!result.ok) return result
+
+    // DB and JSON are durable now. Cache work is deliberately outside the
+    // persistence catch: a cache problem must never reclassify a real commit.
+    state.knowledge.entries = candidateEntries
+    try {
+        primeCacheRow(newRow)
+        indexKnowledgeRow(newRow)
+        state.knowledgeCache.push(newRow)
+        state.normalizedMsgIndex.add(normQ)
+        state.knowledgeCacheById.set(newRow.id, newRow)
+    } catch (e) {
+        logError("knowledge.commitKnowledgeResult", "search-cache update after durable commit failed; rebuilding cache", e)
+        try { refreshKnowledgeCache() }
+        catch (cacheError) { logError("knowledge.commitKnowledgeResult", "search-cache rebuild after durable commit failed", cacheError) }
+    }
+    // Persistent embedding-cache writes happen only after a durable commit.
+    if (emb) {
+        try { setCachedEmbedding(normQ, emb) }
+        catch (e) { logError("knowledge.commitKnowledgeResult", "embedding cache update after durable commit failed", e) }
+    }
+    console.log(`✅ LEARNED: "${normQ.substring(0, 40)}" → "${finalA.substring(0, 40)}"`)
+    return { ok: true }
+}
+
+async function commitKnowledge(q, a) {
+    const result = await commitKnowledgeResult(q, a)
+    return result.ok
 }
 
 /* One review-queue writer, used by every tier that needs human eyes. */
@@ -701,12 +786,12 @@ function bumpKnowledgeHit(id) {
 
 module.exports = {
     init, queueStartupNotice, drainStartupNotices,
-    saveKnowledgeJSON, knowledgeJsonChanged,
+    saveKnowledgeJSON, knowledgeBytes, restoreKnowledgeBytes, serializeKnowledgeJSON, knowledgeJsonChanged,
     buildKnowledgeDB, refreshKnowledgeCache, computeEmbeddingsFor,
     refreshKnowledgeCacheEmbeddings, computeAllMissingEmbeddings,
     findBestReply, fuseConfidence,
     isGarbage, isFiller, isEcho, hasMinimumMeaningfulContent,
     isAnswerRelated, isTooSimilarToExisting, passesAllQualityGates,
     queueForReview, strongRelatedness,
-    commitKnowledge, learn, bumpKnowledgeHit
+    commitKnowledge, commitKnowledgeResult, learn, bumpKnowledgeHit
 }

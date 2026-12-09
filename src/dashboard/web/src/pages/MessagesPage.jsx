@@ -1,53 +1,114 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ConversationList from '../components/ConversationList.jsx'
-import DataStatePanel, { PreviewStateControl } from '../components/DemoDataState.jsx'
+import DataStatePanel from '../components/DemoDataState.jsx'
 import Icon from '../components/Icons.jsx'
 import MessageThread from '../components/MessageThread.jsx'
-import { DEMO_CONVERSATIONS, INCOMING_SAMPLE_TEXT } from '../data/demoData.mjs'
-import {
-  appendIncomingMessage,
-  filterConversations,
-  recoverPreviewState,
-  resolvePreviewState,
-  resolveSelectedConversation,
-  syncSelectedConversationId,
-} from '../data/demoLogic.mjs'
+import { useDashboard } from '../components/DashboardContext.jsx'
+import { filterConversations, resolveSelectedConversation, syncSelectedConversationId } from '../data/demoLogic.mjs'
+import { capConversationRows, createArrivalTracker, mergeChatEvent, reconcileConversationHistory } from '../data/liveLogic.mjs'
 
-const INCOMING_INTERVAL_MS = 8000
-const NEW_ARRIVAL_TIMEOUT_MS = 1000
-const CONVERSATION_FILTERS = [
-  { id: 'all', label: 'All' },
-  { id: 'dm', label: 'DMs' },
-  { id: 'group', label: 'Groups' },
-]
-
-function sampleTime() {
-  return new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
-}
+const CONVERSATION_FILTERS = [{ id: 'all', label: 'All' }, { id: 'dm', label: 'DMs' }, { id: 'group', label: 'Groups' }]
 
 export default function MessagesPage() {
-  const [conversations, setConversations] = useState(DEMO_CONVERSATIONS)
+  const { api, subscribe, connection } = useDashboard()
+  const [conversations, setConversations] = useState([])
   const [kind, setKind] = useState('all')
   const [query, setQuery] = useState('')
-  const [selectedId, setSelectedId] = useState(DEMO_CONVERSATIONS[0].id)
+  const [selectedId, setSelectedId] = useState(null)
   const [isThreadOpen, setIsThreadOpen] = useState(false)
-  const [previewState, setPreviewState] = useState('ready')
-  const [incomingLive, setIncomingLive] = useState(true)
+  const [live, setLive] = useState(true)
+  const [held, setHeld] = useState(false)
   const [lastMessageId, setLastMessageId] = useState(null)
+  const [listLoading, setListLoading] = useState(true)
+  const [listError, setListError] = useState('')
+  const [historyLoadingId, setHistoryLoadingId] = useState(null)
+  const [historyError, setHistoryError] = useState(null)
   const [announcement, setAnnouncement] = useState('')
-  const sampleIndexRef = useRef(0)
+  const liveRef = useRef(live)
+  const heldRef = useRef(false)
+  const selectedIdRef = useRef(null)
+  const listRequestRef = useRef(0)
+  const listArrivalsRef = useRef(createArrivalTracker())
+  const historyRequestsRef = useRef(new Map())
+  const historyArrivalsRef = useRef(new Map())
   const workspaceRef = useRef(null)
   const threadFocusRequestedRef = useRef(false)
   const restoreConversationFocusRef = useRef(null)
+  liveRef.current = live
 
-  const visibleConversations = useMemo(
-    () => filterConversations(conversations, { kind, query }),
-    [conversations, kind, query],
-  )
+  const visibleConversations = useMemo(() => filterConversations(conversations, { kind, query }), [conversations, kind, query])
   const selected = resolveSelectedConversation(visibleConversations, selectedId)
   const resolvedSelectedId = selected?.id || null
-  const viewState = resolvePreviewState(previewState, conversations.length)
-  const incomingRunning = incomingLive && previewState === 'ready' && Boolean(selected)
+  selectedIdRef.current = resolvedSelectedId
+
+  const loadHistory = useCallback(async (conversationId, force = false) => {
+    if (!conversationId) return
+    const previousRequest = historyRequestsRef.current.get(conversationId) || 0
+    const requestId = previousRequest + 1
+    const tracker = createArrivalTracker()
+    tracker.begin()
+    historyRequestsRef.current.set(conversationId, requestId)
+    historyArrivalsRef.current.set(conversationId, tracker)
+    setHistoryLoadingId(conversationId)
+    setHistoryError(null)
+    try {
+      const payload = await api.chatHistory(conversationId, 200)
+      if (historyRequestsRef.current.get(conversationId) !== requestId || !payload.conversation) return
+      const arrivals = tracker.finish([])
+      const reconciled = reconcileConversationHistory(payload.conversation, arrivals, { limit: 200 })
+      setConversations((current) => current.map((row) => row.id === conversationId ? { ...row, ...reconciled, historyLoaded: true } : row))
+      historyArrivalsRef.current.delete(conversationId)
+    } catch (error) {
+      if (historyRequestsRef.current.get(conversationId) === requestId) {
+        tracker.cancel()
+        historyArrivalsRef.current.delete(conversationId)
+      }
+      if (error?.name !== 'AbortError') setHistoryError({ id: conversationId, message: error?.message || 'Conversation history could not be loaded.' })
+    } finally {
+      if (historyRequestsRef.current.get(conversationId) === requestId) setHistoryLoadingId(null)
+    }
+    void force
+  }, [api])
+
+  const loadList = useCallback(async () => {
+    const requestId = ++listRequestRef.current
+    listArrivalsRef.current.begin()
+    setListLoading(true)
+    try {
+      const payload = await api.chats(100)
+      if (requestId !== listRequestRef.current) return []
+      const freshRows = Array.isArray(payload.rows) ? payload.rows : []
+      const arrivals = listArrivalsRef.current.finish([])
+      setConversations((current) => {
+        const base = freshRows.map((row) => {
+          const previous = current.find((candidate) => candidate.id === row.id)
+          return {
+            ...row,
+            messages: previous?.messages || [],
+            historyLoaded: Boolean(previous?.historyLoaded && Number(row.timestamp || 0) <= Number(previous.timestamp || 0)),
+          }
+        })
+        const merged = arrivals.reduce((rows, event) => mergeChatEvent(rows, event, { selectedId: selectedIdRef.current }), base)
+        return capConversationRows(merged.sort((left, right) => Number(right.timestamp || 0) - Number(left.timestamp || 0)), { selectedId: selectedIdRef.current }).rows
+      })
+      setListError('')
+      return freshRows
+    } catch (error) {
+      if (requestId === listRequestRef.current) listArrivalsRef.current.cancel()
+      if (error?.name !== 'AbortError') setListError(error?.message || 'Conversations could not be loaded.')
+      return []
+    } finally {
+      if (requestId === listRequestRef.current) setListLoading(false)
+    }
+  }, [api])
+
+  const refreshAll = useCallback(async () => {
+    const freshRows = await loadList()
+    const targetId = freshRows.some((row) => row.id === selectedIdRef.current) ? selectedIdRef.current : freshRows[0]?.id
+    if (targetId) await loadHistory(targetId, true)
+  }, [loadHistory, loadList])
+
+  useEffect(() => { void loadList() }, [loadList])
 
   useEffect(() => {
     const nextSelectedId = syncSelectedConversationId(selectedId, resolvedSelectedId)
@@ -56,6 +117,57 @@ export default function MessagesPage() {
       setLastMessageId(null)
     }
   }, [resolvedSelectedId, selectedId])
+
+  useEffect(() => {
+    if (selected && !selected.historyLoaded && historyLoadingId !== selected.id && historyError?.id !== selected.id) void loadHistory(selected.id)
+  }, [selected, historyLoadingId, historyError, loadHistory])
+
+  const pruneConversationState = useCallback((evictedIds) => {
+    for (const id of evictedIds) {
+      historyRequestsRef.current.delete(id)
+      historyArrivalsRef.current.get(id)?.cancel()
+      historyArrivalsRef.current.delete(id)
+    }
+    if (evictedIds.length) {
+      setHistoryLoadingId((current) => evictedIds.includes(current) ? null : current)
+      setHistoryError((current) => current && evictedIds.includes(current.id) ? null : current)
+      setLastMessageId(null)
+    }
+  }, [])
+
+  useEffect(() => subscribe((type, data) => {
+    const markHeld = () => {
+      if (!heldRef.current) setAnnouncement('New message data is waiting. Resume to refetch every held arrival.')
+      heldRef.current = true
+      setHeld(true)
+    }
+    if (type === 'resync') {
+      if (liveRef.current) void refreshAll()
+      else markHeld()
+      return
+    }
+    if (type !== 'chat') return
+    if (!liveRef.current) {
+      markHeld()
+      return
+    }
+    const conversationId = data.conversationId || data.id
+    listArrivalsRef.current.add(data)
+    historyArrivalsRef.current.get(conversationId)?.add({
+      ...data.message,
+      name: data.name,
+      preview: data.preview,
+      timestamp: data.timestamp,
+    })
+    setConversations((current) => {
+      const next = mergeChatEvent(current, data, { selectedId: selectedIdRef.current })
+      const retained = new Set(next.map((row) => row.id))
+      const evicted = current.filter((row) => !retained.has(row.id)).map((row) => row.id)
+      if (evicted.length) window.queueMicrotask(() => pruneConversationState(evicted))
+      return next
+    })
+    if (conversationId === selectedIdRef.current) setLastMessageId(data.message?.id || null)
+  }), [pruneConversationState, refreshAll, subscribe])
 
   useEffect(() => {
     if (!isThreadOpen || !threadFocusRequestedRef.current) return
@@ -72,59 +184,22 @@ export default function MessagesPage() {
     const conversationId = restoreConversationFocusRef.current
     restoreConversationFocusRef.current = null
     const buttons = workspaceRef.current?.querySelectorAll('[data-conversation-id]') ?? []
-    const selectedButton = Array.from(buttons).find((button) => button.dataset.conversationId === conversationId)
-    selectedButton?.focus()
+    Array.from(buttons).find((button) => button.dataset.conversationId === conversationId)?.focus()
   }, [isThreadOpen, resolvedSelectedId])
 
-  // The thread-open flag only drives the mobile overlay layout (<=56.25rem, the
-  // same breakpoint as messages.css). Desktop shows both panels side by side,
-  // so crossing to desktop must clear the flag: left set, it hides the whole
-  // conversation list on the way back to mobile. Focus restoration is skipped
-  // for this reset because no conversation button was focused beforehand.
+  // The mobile thread flag shares the exact 56.25rem breakpoint with messages.css.
   useEffect(() => {
     const mobileQuery = window.matchMedia('(max-width: 56.25rem)')
-    const handleBreakpointChange = (event) => {
-      if (!event.matches) setIsThreadOpen(false)
-    }
+    const handleBreakpointChange = (event) => { if (!event.matches) setIsThreadOpen(false) }
     mobileQuery.addEventListener('change', handleBreakpointChange)
     return () => mobileQuery.removeEventListener('change', handleBreakpointChange)
   }, [])
 
-  const addIncoming = useCallback((announce = false) => {
-    if (!selected) return
-    const sequence = sampleIndexRef.current
-    sampleIndexRef.current += 1
-    const message = {
-      id: `sample-incoming-${sequence + 1}`,
-      direction: 'them',
-      time: sampleTime(),
-      body: INCOMING_SAMPLE_TEXT[sequence % INCOMING_SAMPLE_TEXT.length],
-    }
-    setConversations((current) => appendIncomingMessage(current, selected.id, message))
-    setLastMessageId(message.id)
-    if (announce) setAnnouncement(`Sample incoming message ${sequence + 1} added to ${selected.name}.`)
-  }, [selected])
-
-  useEffect(() => {
-    if (!incomingRunning) return undefined
-    const timer = window.setInterval(() => addIncoming(false), INCOMING_INTERVAL_MS)
-    return () => window.clearInterval(timer)
-  }, [incomingRunning, addIncoming])
-
   useEffect(() => {
     if (lastMessageId === null) return undefined
-    const timer = window.setTimeout(() => setLastMessageId(null), NEW_ARRIVAL_TIMEOUT_MS)
+    const timer = window.setTimeout(() => setLastMessageId(null), 1000)
     return () => window.clearTimeout(timer)
   }, [lastMessageId])
-
-  const toggleIncoming = () => {
-    setIncomingLive((current) => !current)
-    setAnnouncement(incomingLive ? 'Simulated incoming messages paused.' : 'Simulated incoming messages resumed.')
-  }
-
-  const focusSearch = () => {
-    window.requestAnimationFrame(() => document.getElementById('conversation-search')?.focus())
-  }
 
   const selectConversation = (conversationId) => {
     threadFocusRequestedRef.current = true
@@ -138,32 +213,37 @@ export default function MessagesPage() {
     setIsThreadOpen(false)
   }
 
+  const toggleLive = () => {
+    const next = !live
+    setLive(next)
+    if (next) {
+      setAnnouncement('Live messages resumed. Refetching the list and selected history.')
+      heldRef.current = false
+      setHeld(false)
+      void refreshAll()
+    } else setAnnouncement('Live message updates paused. Resume to refetch every held arrival.')
+  }
+
   const clearFilters = () => {
     setKind('all')
     setQuery('')
-    focusSearch()
-  }
-
-  const retry = () => {
-    setPreviewState(recoverPreviewState())
-    setAnnouncement('Sample conversations recovered. Ready data is visible.')
-    focusSearch()
+    window.requestAnimationFrame(() => document.getElementById('conversation-search')?.focus())
   }
 
   let content
-  if (viewState === 'loading') {
-    content = <DataStatePanel state="loading" title="Loading sample conversations" description="Building synthetic conversation history locally." skeletonRows={5} />
-  } else if (viewState === 'error') {
-    content = <DataStatePanel state="error" title="Sample messages unavailable" description="This simulated local error did not change any conversation history." actionLabel="Retry sample load" onAction={retry} />
-  } else if (viewState === 'empty') {
-    content = <DataStatePanel state="empty" title="No sample conversations" description={previewState === 'empty' ? 'The empty preview is active. Choose Ready to restore the synthetic conversations.' : 'There are no synthetic conversations to display.'} />
+  if (listLoading && conversations.length === 0) {
+    content = <DataStatePanel state="loading" title="Loading conversations" description="Reading the current DM and group list." skeletonRows={5} />
+  } else if (listError && conversations.length === 0) {
+    content = <DataStatePanel state="error" title="Messages unavailable" description={listError} actionLabel="Retry conversations" onAction={() => void refreshAll()} />
+  } else if (conversations.length === 0) {
+    content = <DataStatePanel state="empty" title="No conversations yet" description="DM and group history will appear here after the bot records messages." actionLabel="Refresh conversations" onAction={() => void refreshAll()} />
   } else if (visibleConversations.length === 0) {
-    content = <DataStatePanel state="empty" title="No conversations match" description="No synthetic name or message matches the current type and search filters." actionLabel="Clear conversation filters" onAction={clearFilters} />
+    content = <DataStatePanel state="empty" title="No conversations match" description="No name, preview, or loaded message body matches the current filters." actionLabel="Clear conversation filters" onAction={clearFilters} />
   } else {
     content = (
       <div ref={workspaceRef} className={isThreadOpen ? 'messages-workspace is-thread-open' : 'messages-workspace'}>
         <ConversationList conversations={visibleConversations} selectedId={resolvedSelectedId} onSelect={selectConversation} />
-        <MessageThread conversation={selected} lastMessageId={lastMessageId} onAnimationComplete={() => setLastMessageId(null)} onBack={closeThread} />
+        {selected && <MessageThread conversation={selected} loading={historyLoadingId === selected.id && !selected.historyLoaded} error={historyError?.id === selected.id ? historyError.message : ''} onRetry={() => void loadHistory(selected.id, true)} lastMessageId={lastMessageId} onAnimationComplete={() => setLastMessageId(null)} onBack={closeThread} />}
       </div>
     )
   }
@@ -171,53 +251,20 @@ export default function MessagesPage() {
   return (
     <section className="demo-page messages-page container" aria-labelledby="messages-title">
       <header className="demo-page-header">
-        <div>
-          <h1 id="messages-title">Incoming messages</h1>
-          <p className="lead">Browse synthetic DM and group histories with local sample arrivals.</p>
-        </div>
-        <p className="demo-disclosure"><strong>Synthetic demo conversations.</strong> Names, messages and media notes are samples. No phone numbers, live chats or files are used.</p>
+        <div><h1 id="messages-title">Incoming messages</h1><p className="lead">Browse current DM and group histories with all three message directions.</p></div>
+        <p className="demo-disclosure"><strong>{connection === 'live' ? 'Live local messages.' : 'Reconnecting local messages.'}</strong> Media remains a text note; this dashboard never renders or downloads attachments.</p>
       </header>
-
       <section className="messages-controls" aria-label="Conversation controls">
         <div className="demo-toolbar">
-          <div className="control-field">
-            <span className="control-label" id="conversation-filter-label">Conversation type</span>
-            <div className="filter-group" role="group" aria-labelledby="conversation-filter-label">
-              {CONVERSATION_FILTERS.map((filter) => (
-                <button key={filter.id} type="button" className="filter-chip" aria-pressed={kind === filter.id} onClick={() => setKind(filter.id)}>
-                  {filter.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="control-field search-field">
-            <label htmlFor="conversation-search">Search conversations</label>
-            <input id="conversation-search" className="control-input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search sample names and messages" />
-          </div>
-          <PreviewStateControl value={previewState} onChange={setPreviewState} />
+          <div className="control-field"><span className="control-label" id="conversation-filter-label">Conversation type</span><div className="filter-group" role="group" aria-labelledby="conversation-filter-label">{CONVERSATION_FILTERS.map((filter) => <button key={filter.id} type="button" className="filter-chip" aria-pressed={kind === filter.id} onClick={() => setKind(filter.id)}>{filter.label}</button>)}</div></div>
+          <div className="control-field search-field"><label htmlFor="conversation-search">Search conversations</label><input id="conversation-search" className="control-input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search names, previews and loaded messages" /></div>
         </div>
         <div className="incoming-controls">
-          <div className="incoming-actions">
-            <button className="button button--quiet" type="button" onClick={toggleIncoming} disabled={previewState !== 'ready' || !selected}>
-              <Icon name={incomingLive ? 'pause' : 'play'} size={16} />
-              {incomingLive ? 'Pause sample incoming' : 'Resume sample incoming'}
-            </button>
-            <button className="button button--quiet" type="button" onClick={() => addIncoming(true)} disabled={previewState !== 'ready' || !selected}>
-              Add sample incoming
-            </button>
-          </div>
-          <p className="incoming-status" role="status">
-            {incomingRunning
-              ? `Live · one local message every 8 seconds in ${selected.name}`
-              : viewState === 'ready' && !selected
-                ? 'No conversation is visible. Clear the filters to choose a sample chat.'
-                : incomingLive
-                  ? 'Incoming simulation held during this preview state'
-                  : 'Paused · automatic incoming messages stopped'}
-          </p>
+          <div className="incoming-actions"><button className="button button--quiet" type="button" onClick={toggleLive}><Icon name={live ? 'pause' : 'play'} size={16} />{live ? 'Pause live messages' : 'Resume and refetch'}</button><button className="button button--quiet" type="button" onClick={() => void refreshAll()} disabled={listLoading || Boolean(historyLoadingId)}>Refresh messages</button></div>
+          <p className="incoming-status" role="status">{listLoading || historyLoadingId ? 'Refreshing current data' : live ? 'Live arrivals update the open thread' : `Arrivals held${held ? ' · new data waiting' : ''}`}</p>
         </div>
       </section>
-
+      {listError && conversations.length > 0 && <p className="inline-error" role="alert">{listError} Showing the last loaded list.</p>}
       <div className="messages-content">{content}</div>
       <p className="visually-hidden" aria-live="polite" aria-atomic="true">{announcement}</p>
     </section>

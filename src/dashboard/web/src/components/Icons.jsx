@@ -10,6 +10,7 @@ const paths = {
   play: <><path d="m8 5 11 7-11 7Z" /></>,
   arrow: <><path d="M5 12h14" /><path d="m14 7 5 5-5 5" /></>,
   local: <><path d="M12 3 4 7v5c0 5 3.5 8 8 9 4.5-1 8-4 8-9V7Z" /><path d="m8 12 3 3 5-6" /></>,
+  logout: <><path d="M10 5H5v14h5" /><path d="M13 8l4 4-4 4" /><path d="M8 12h9" /></>,
 }
 
 export default function Icon({ name, size = 18, className = '' }) {
