@@ -6,10 +6,10 @@ Brainige WhatsApp Bot answers real customer questions and stores private message
 
 | Version | Security fixes |
 |---|---|
-| 6.5.x | Yes |
-| Older than 6.5.x | No |
+| 6.6.x | Yes |
+| Older than 6.6.x | No |
 
-Only the latest 6.5.x release receives security fixes, so update older versions and check whether the problem remains before reporting it.
+Only the latest 6.6.x release receives security fixes, so update older versions and check whether the problem remains before reporting it.
 
 ## How to report a vulnerability
 

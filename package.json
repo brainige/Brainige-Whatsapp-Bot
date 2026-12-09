@@ -1,7 +1,7 @@
 {
   "name": "brainige-whatsapp-bot",
-  "version": "6.5.0",
-  "description": "Brainige WhatsApp auto-reply bot (modular v6.5)",
+  "version": "6.6.0",
+  "description": "Brainige WhatsApp auto-reply bot (modular v6.6.0)",
   "main": "bot.js",
   "private": true,
   "engines": {

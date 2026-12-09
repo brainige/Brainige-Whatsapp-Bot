@@ -1,6 +1,6 @@
 # Brainige WhatsApp Bot
 
-![version](https://img.shields.io/badge/version-6.5.0-informational)
+![version](https://img.shields.io/badge/version-6.6.0-informational)
 ![license](https://img.shields.io/badge/license-Apache%202.0-blue)
 ![node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)
 
@@ -188,7 +188,7 @@ If you'd like to try the authenticated health route, start the bot first. Set `D
 curl -H "Authorization: Bearer $DASHBOARD_TOKEN" http://127.0.0.1:7800/health
 ```
 
-Live data wiring and the remaining production screens will arrive in 6.6.0.
+Live data wiring and the remaining production screens are planned for a later release.
 
 ## Testing
 
@@ -231,7 +231,7 @@ test/                 the seventeen suites, boot checks, and their stubs
 
 ## Roadmap
 
-- **6.6.0** will add dashboard screens for live chat, link scans, and logs, followed by admin controls.
+- **Dashboard:** Later releases will add live chat, link scans, logs, and admin controls.
 - **Later versions** may cover the postponed Baileys migration, voice messages, text extraction from images, scheduled broadcasts, and group moderation.
 - **Cloud LLMs, a plugin system, and multi-session support** aren't planned for now.
 

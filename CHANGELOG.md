@@ -4,7 +4,7 @@ All notable user-facing changes to Brainige WhatsApp Bot are listed here, newest
 
 ## [Unreleased]
 
-These changes will ship as **6.6.0** after the web dashboard is complete.
+## [6.6.0] - 2026-12-09
 
 ### Added
 

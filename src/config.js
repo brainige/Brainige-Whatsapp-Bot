@@ -8,7 +8,7 @@ const fs = require("fs-extra")
 const path = require("path")
 const state = require("./state")
 
-const VERSION = "6.5"
+const VERSION = "6.6.0"
 
 const ADMIN       = process.env.ADMIN || ""
 const VT_API_KEY  = process.env.VT_API_KEY || ""
