@@ -28,7 +28,7 @@ const { logIncoming, logBotReply, logOutgoing, logHumanNeeded, logAdminActivity,
 const { markProcessed, preRegisterBotText, trackBotReply, isBotSentText, getLastMessage, setLastMessage } = require("./tracking")
 const { notifyAdmin, notifyAdminBatched } = require("./notify")
 const sendGuard = require("./sendGuard")
-const { extractURLs, stripURLs, checkURL, getContactName, appendLinkLedger, buildLinkEntry, URL_SCAN_MAX_CHARS } = require("./security")
+const { extractURLs, stripURLs, checkURLDetailed, getContactName, appendLinkLedger, buildLinkEntry, URL_SCAN_MAX_CHARS } = require("./security")
 const { callLLM } = require("./llm")
 const { checkAndTriggerPause, isUserPaused, isGloballyPaused, isInDND, getPauseDuration } = require("./pause")
 const { activateHandoff, isHandoffActive } = require("./handoff")
@@ -484,11 +484,22 @@ async function onMessage(message) {
             const name = await getContactName(senderJid)
             const sourceLabel = `${getNumber(senderJid)}${isGroup ? ` in ${groupName || "group"}` : ""}`
             const verdicts = await Promise.all(urls.map(url =>
-                checkURL(url, sourceLabel, senderJid, name, isGroup ? "group" : "dm", groupName)))
-            if (verdicts.some(v => !v)) {
+                checkURLDetailed(url, sourceLabel, senderJid, name, isGroup ? "group" : "dm", groupName)))
+            if (verdicts.some(v => v && v.verdict === "malicious")) {
                 logHumanNeeded(user, rawBody, "unsafe_link")
                 bumpDigest(null, "unsafe_link")
                 return   // stop processing this message (no contact reply)
+            }
+            const unchecked = verdicts.find(v => !v || v.allow !== true)
+            if (unchecked !== undefined) {
+                // Queue saturation is NOT a safe VT verdict and is NOT the
+                // owner's documented VT-outage fail-open path. Stop for human
+                // review with an honest category; no-key/outage results still
+                // carry allow:true and continue as before.
+                const reason = unchecked && unchecked.reason === "vt_queue_full" ? "vt_queue_full" : "link_not_checked"
+                logHumanNeeded(user, rawBody, reason)
+                bumpDigest(null, reason)
+                return
             }
         }
 

@@ -62,9 +62,16 @@ async function main() {
     const snapSettingsBak = snapshotFile(PATHS.SETTINGS + ".bak")
     const snapMemoryBak = snapshotFile(PATHS.MEMORY + ".bak")
 
-    // ── patch checkURL to simulate a MALICIOUS verdict ──
+    // ── patch URL checks to simulate a MALICIOUS verdict ──
     const security = require("../src/security")
-    security.checkURL = async () => false   // malicious verdict, no network
+    let legacyUrlVerdict = async () => false
+    let detailedUrlVerdict = async () => ({ allow: false, verdict: "malicious", reason: "virustotal" })
+    // Stable wrappers work even though the handler destructures imports once.
+    security.checkURL = (...args) => legacyUrlVerdict(...args)
+    security.checkURLDetailed = (...args) => detailedUrlVerdict(...args)
+    // Isolate the URL decision: unrelated human-needed rules must not make the
+    // safe-link positive control silent for a different reason.
+    require("../src/humanNeeded").needsHumanFull = async () => ({ hit: false, layer: null, label: null })
 
     const handler = require("../src/handler")
 
@@ -91,6 +98,42 @@ async function main() {
     const hnLog = fs.readFileSync(PATHS.LOG_HN, "utf8")
     check("human_needed log has unsafe_link entry", hnLog.includes("unsafe_link"))
     check("digest counted unsafe_link", (state.settings.digestState.hnCategories || {}).unsafe_link >= 1)
+
+    // ── P0 F-01: queue-full unchecked links stop before the reply engine ──
+    console.log("── VT queue-full link → human review, no automatic reply ──")
+    const queueReplies = []
+    const sendGuard = require("../src/sendGuard")
+    const originalGuardCustomerReply = sendGuard.guardCustomerReply
+    const makeLinkMessage = (id) => ({
+        id: { _serialized: id }, body: "thank you https://example.com", fromMe: false, from: TEST_USER,
+        hasMedia: false, type: "chat", hasQuotedMsg: false,
+        reply: async (text) => { queueReplies.push(text); return { id: { _serialized: id + "_SENT" } } },
+        getChat: async () => ({ name: null }), getQuotedMessage: async () => null
+    })
+    const hnBeforeQueue = fs.readFileSync(PATHS.LOG_HN, "utf8")
+    const queueDigestBefore = (state.settings.digestState.hnCategories || {}).vt_queue_full || 0
+    sendGuard.guardCustomerReply = (chatId, text, run) => run()
+    try {
+        // The old handler used checkURL and allowed this message. The fixed
+        // handler consumes the detailed result and must stop before replying.
+        legacyUrlVerdict = async () => true
+        detailedUrlVerdict = async () => ({ allow: false, verdict: "not_checked", reason: "vt_queue_full" })
+        await handler.onMessage(makeLinkMessage("TEST_MSG_QUEUE_FULL"))
+        check("queue-full unchecked link receives ZERO automatic replies", queueReplies.length === 0)
+        const hnAfterQueue = fs.readFileSync(PATHS.LOG_HN, "utf8")
+        check("queue-full block is logged as vt_queue_full, not mislabeled malicious",
+            hnAfterQueue.slice(hnBeforeQueue.length).includes("vt_queue_full"))
+        check("digest counts vt_queue_full exactly once",
+            ((state.settings.digestState.hnCategories || {}).vt_queue_full || 0) === queueDigestBefore + 1)
+
+        detailedUrlVerdict = async () => ({ allow: true, verdict: "safe", reason: "virustotal" })
+        const beforeSafeControl = queueReplies.length
+        await handler.onMessage(makeLinkMessage("TEST_MSG_SAFE_CONTROL"))
+        check("safe-link positive control still reaches the normal quick reply",
+            queueReplies.length === beforeSafeControl + 1)
+    } finally {
+        sendGuard.guardCustomerReply = originalGuardCustomerReply
+    }
 
     // ── ledger writer (real functions, no patch) ──
     console.log("── links.jsonl ledger writer ──")

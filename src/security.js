@@ -83,8 +83,10 @@ const BARE_URL_TLDS = [
     "sbs", "page", "one", "pro", "wiki", "vip", "tech", "zone", "click", "today"
 ]
 const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-const SHORTENER_RE = new RegExp(`(?:${URL_SHORTENERS.map(escRe).join("|")})(?:/[^\\s<>"']*)?`, "gi")
-const BARE_DOMAIN_RE = new RegExp(`\\b[a-z0-9][a-z0-9-]*(?:\\.[a-z0-9-]+)*\\.(?:${BARE_URL_TLDS.join("|")})(?:/[^\\s<>"']*)?`, "gi")
+// Match a complete shortener hostname, never a substring inside another host
+// (for example, rabbit.ly must not be truncated to bit.ly).
+const SHORTENER_RE = new RegExp(`(?<![a-z0-9.-])(?:${URL_SHORTENERS.map(escRe).join("|")})(?![a-z0-9.-])(?:/[^\\s<>"']*)?`, "gi")
+const BARE_DOMAIN_RE = new RegExp(`\\b[a-z0-9][a-z0-9-]*(?:\\.[a-z0-9-]+)*\\.(?:${BARE_URL_TLDS.join("|")})(?![a-z0-9.-])(?:/[^\\s<>"']*)?`, "gi")
 /* Bounded flat pattern (no catastrophic backtracking): the local part is
    length-capped, so a long run of dots/hyphens without an "@" can no longer
    make the engine re-try every start position — one 64KB spam message used
@@ -219,11 +221,11 @@ function buildLinkEntry(url, jid, contactName, chatType, chatName, verdict) {
 }
 
 /* ── VirusTotal check with ledger + admin-only flags ── */
-async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chatName) {
+async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatType, chatName) {
     // No API key configured — record as not_checked, no scan.
     if (!VT_API_KEY) {
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
-        return true
+        return { allow: true, verdict: "not_checked", reason: "no_api_key" }
     }
 
     // A1 fix: trusted domains are declared safe by hostname — never by substring.
@@ -231,7 +233,7 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
         // Trusted-SAFE checks are SILENT —
         // ledger only. The old per-link admin message was pure spam.
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "safe"))
-        return true
+        return { allow: true, verdict: "safe", reason: "trusted" }
     }
 
     const lurl = url.toLowerCase()
@@ -244,7 +246,7 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
             // Cached-SAFE is silent; a cached
             // UNSAFE verdict is now notified IMMEDIATELY (it never was before).
             if (!c.safe) notifyAdmin(`🚨 UNSAFE link (cached verdict)${sourceLabel ? `\nFrom: ${sourceLabel}` : ""}:\n${url}\nNo reply was sent to the contact.`)
-            return c.safe
+            return { allow: c.safe, verdict: c.safe ? "safe" : "malicious", reason: "cached" }
         }
         state.urlCache.delete(cacheKey)
     }
@@ -255,7 +257,7 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
            Ledger it and tell the owner immediately (never silent). */
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
         notifyAdmin(`⚠️ VirusTotal wait queue is full — a link from ${sourceLabel || "a sender"} was NOT scanned (ledgered not_checked):\n${url}`)
-        return true
+        return { allow: false, verdict: "not_checked", reason: "vt_queue_full" }
     }
 
     const MAX_RETRIES = 3
@@ -284,7 +286,7 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
             } else {
                 notifyAdminBatched("Safe link scans", `✅ SAFE ${url}${sourceLabel ? ` (from ${sourceLabel})` : ""}`)
             }
-            return safe
+            return { allow: safe, verdict: safe ? "safe" : "malicious", reason: "virustotal" }
         } catch (e) {
             console.log(`⚠️  VT ERROR (attempt ${attempt}/${MAX_RETRIES}):`, e.message)
             if (attempt < MAX_RETRIES) await sleep(1000 * Math.pow(2, attempt - 1))
@@ -295,10 +297,17 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
     appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
     console.log(`⚠️  VT: All retries failed for ${lurl.substring(0, 60)} — allowing (fail open)`)
     notifyAdmin(`🚨 VirusTotal unreachable (fail-open): this link was NOT scanned:\n${url}${sourceLabel ? `\nFrom: ${sourceLabel}` : ""}\nIt was allowed through — treat unknown links with care.`)
-    return true
+    return { allow: true, verdict: "not_checked", reason: "vt_unavailable" }
+}
+
+// Backward-compatible boolean API for existing callers and tests. The message
+// handler uses checkURLDetailed so unchecked queue overflow cannot look safe.
+async function checkURL(...args) {
+    const result = await checkURLDetailed(...args)
+    return result.allow
 }
 
 module.exports = {
     vtAcquire, vtInitForTests, extractURLs, stripURLs, isTrustedURL, getHostname,
-    getContactName, appendLinkLedger, buildLinkEntry, checkURL, URL_SCAN_MAX_CHARS
+    getContactName, appendLinkLedger, buildLinkEntry, checkURLDetailed, checkURL, URL_SCAN_MAX_CHARS
 }

@@ -145,6 +145,28 @@ async function main() {
     check("empty text → no URLs", security.extractURLs("").length === 0)
     check("stripURLs removes the bare link text", security.stripURLs("go bit.ly/x now").replace(/\s+/g, " ").trim() === "go now")
 
+    /* P0 F-02: a shortener substring must never replace the real hostname. */
+    urls = security.extractURLs("rabbit.ly/path")
+    check("rabbit.ly/path keeps rabbit.ly (never becomes bit.ly)",
+        urls.length === 1 && security.getHostname(urls[0]) === "rabbit.ly" && urls[0] === "https://rabbit.ly/path")
+    urls = security.extractURLs("not-bit.ly/path")
+    check("not-bit.ly/path keeps the complete hostname",
+        urls.length === 1 && security.getHostname(urls[0]) === "not-bit.ly")
+    urls = security.extractURLs("bit.ly.evil.example/path")
+    check("bit.ly.evil.example is never truncated to bit.ly",
+        urls.every(u => security.getHostname(u) !== "bit.ly"))
+    urls = security.extractURLs("bit.ly.evil.com/path")
+    check("a longer .com hostname containing bit.ly stays complete",
+        urls.length === 1 && security.getHostname(urls[0]) === "bit.ly.evil.com")
+    urls = security.extractURLs("RABBIT.LY/Path")
+    check("uppercase embedded shortener text also keeps the real host",
+        urls.length === 1 && security.getHostname(urls[0]) === "rabbit.ly")
+    urls = security.extractURLs("BIT.LY/AbC")
+    check("an uppercase real shortener is still captured",
+        urls.length === 1 && security.getHostname(urls[0]) === "bit.ly")
+    check("stripURLs removes all of rabbit.ly, not only the bit.ly substring",
+        security.stripURLs("go rabbit.ly/path now").replace(/\s+/g, " ").trim() === "go now")
+
     /* ═══════════ #6: ping URL derived from LLM_URL ═══════════ */
     console.log("\n── #6: the LM Studio ping follows LLM_URL ──")
     check("default LLM_URL → default models URL",
@@ -219,6 +241,28 @@ async function main() {
             postOpts.length >= 3 && postOpts.every(o => o && o.timeout === 8000))
         check("VT GET (report fetch) carries timeout: 8000 on every attempt",
             getOpts.length >= 3 && getOpts.every(o => o && o.timeout === 8000))
+    }
+
+    /* P0 F-01: local queue saturation must not look like a safe VT verdict. */
+    {
+        const previousNextAllowedAt = state.vtBucket.nextAllowedAt
+        const previousWaiters = state.vtBucket.waiters
+        let detailed = null
+        let legacyAllowed = null
+        try {
+            state.vtBucket.nextAllowedAt = Date.now() + 60000
+            state.vtBucket.waiters = 20
+            if (typeof security.checkURLDetailed === "function") {
+                detailed = await security.checkURLDetailed("https://testg-queue.example.com/x", "testg", TEST_USER, null, "dm", "")
+            }
+            legacyAllowed = await security.checkURL("https://testg-queue.example.com/x", "testg", TEST_USER, null, "dm", "")
+        } finally {
+            state.vtBucket.nextAllowedAt = previousNextAllowedAt
+            state.vtBucket.waiters = previousWaiters
+        }
+        check("queue-full result is explicit not_checked + blocked + vt_queue_full",
+            detailed && detailed.allow === false && detailed.verdict === "not_checked" && detailed.reason === "vt_queue_full")
+        check("the backward-compatible checkURL wrapper also blocks queue overflow", legacyAllowed === false)
     }
 
     /* ═══════════ group-member quotes → review queue ═══════════ */

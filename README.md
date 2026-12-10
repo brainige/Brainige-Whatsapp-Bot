@@ -60,7 +60,8 @@ The review queue, miss log, and owner handoff reduce the risk of a small model g
 
 ## Requirements
 
-- Install Node.js 20 or newer
+- Install Node.js 20 or newer. The bot still runs on Node.js; Bun is only the package manager
+- Install [Bun](https://bun.sh/docs/installation). Bun 1.3.14 is the version verified for this project
 - Install Google Chrome so `whatsapp-web.js` can control it headlessly
 - Install LM Studio on the same machine and load a model. Any model served by LM Studio works. The default config expects Qwen3-1.7B at `http://127.0.0.1:1234`. If you choose another model, set `LLM_MODEL`
 - Add a VirusTotal API key if you want link scanning. You can use the free tier. If you don't add a key, the bot records links without scanning them
@@ -72,13 +73,15 @@ Once you've cloned the repository, run these commands in your terminal:
 ```bash
 git clone https://github.com/brainige/Brainige-Whatsapp-Bot.git
 cd Brainige-Whatsapp-Bot
-npm install
+bun install
 cp .env.example .env
 ```
 
 If `cp` isn't available in your Windows terminal, use your file manager to copy `.env.example` to `.env` instead.
 
-On Windows, `better-sqlite3` and `sharp` need native binaries placed by install scripts. If either module doesn't load, run `npm rebuild better-sqlite3` or `npm rebuild sharp`.
+Bun is the default package manager for this project. Use `bun.lock` for normal installs. `package-lock.json` is kept temporarily as a rollback reference, not as a second lockfile to update.
+
+On Windows, `better-sqlite3` uses its bundled prebuilt binary. Only `sharp` is trusted to run its native install script. If either native module doesn't load, review the package's install script and run `bun pm trust sharp` or `bun pm trust better-sqlite3`, then run `bun install`. The trust command adds that package to `trustedDependencies`, so do not run it for packages you have not reviewed.
 
 Open `.env` and fill in the values below. If you don't have a VirusTotal key yet, leave it empty.
 
@@ -99,7 +102,7 @@ Open `.env` and fill in the values below. If you don't have a VirusTotal key yet
 
 Before you start the bot, load a model in LM Studio and install Chrome.
 
-1. Run `npm start`.
+1. Run `bun run start`.
 2. Scan the QR code shown in the terminal. Open WhatsApp on your phone, then go to **Linked devices** and **Link a device**. You'll only need to do this once.
 3. Keep the session in `.wwebjs_auth/`. You won't need another scan. When you want to log out, stop the bot and delete that folder.
 
@@ -185,10 +188,10 @@ To use the dashboard:
 2. Build the frontend:
 
    ```bash
-   npm run build:dashboard
+   bun run build:dashboard
    ```
 
-3. Run `npm start` and open `http://127.0.0.1:7800`, or your configured port.
+3. Run `bun run start` and open `http://127.0.0.1:7800`, or your configured port.
 
 You'll need to rerun that build command after changing the frontend. Without a build, `/` returns `503 frontend_not_built`. To check the authenticated health route, set `DASHBOARD_TOKEN` in your terminal to the same value and run:
 
@@ -203,7 +206,7 @@ Browser file upload and clickable saved-media links are not included. The WhatsA
 For normal verification, run:
 
 ```bash
-npm test
+bun run test
 ```
 
 You'll get **941 checks plus a boot test**. They cover bot behavior, dashboard APIs, real browser flows, full-stack wiring, and fault injection for failed disk writes and backups. The boot test starts the real `bot.js` with stubbed WhatsApp and checks a clean Ctrl+C shutdown.
@@ -211,16 +214,18 @@ You'll get **941 checks plus a boot test**. They cover bot behavior, dashboard A
 Run a dashboard group or the separate performance check when you need it:
 
 ```bash
-npm run test:dashboard
-npm run test:dashboard:frontend
-npm run test:dashboard:browser
-npm run test:dashboard:fullstack
-npm run test:dashboard:performance
+bun run test:dashboard
+bun run test:dashboard:frontend
+bun run test:dashboard:browser
+bun run test:dashboard:fullstack
+bun run test:dashboard:performance
 ```
 
 You'll find 18 checks in the performance suite. It's separate because frame cadence depends on your browser and hardware.
 
 The suites run offline with synthetic data. Temporary stores isolate fault-injection tests. Other suites snapshot and restore the project files they touch. No real WhatsApp session or external service is used, and secret values are never printed.
+
+`bun audit` checks public package names and versions against npm's advisory service without changing files. Do not run `bun audit fix` or `bun audit fix --latest` just to reach zero. Review the dry-run and every version change first; major upgrades are separate work.
 
 ## Project layout
 
@@ -268,15 +273,15 @@ If you find a bug or need a feature, use [GitHub Issues](https://github.com/brai
 
 ## Troubleshooting
 
-**`better-sqlite3` or `sharp` won't load after install.** Run `npm rebuild better-sqlite3` or `npm rebuild sharp`. Install scripts place the required native binaries.
+**`better-sqlite3` or `sharp` won't load after install.** Review the package's install script, then run `bun pm trust better-sqlite3` or `bun pm trust sharp` and `bun install`. Only trust packages you have reviewed.
 
-**The embedding model won't load, but the bot still answers.** Repair `sharp` with `npm rebuild sharp`, then restart. Without the model, semantic search falls back to word overlap. Your answers can get weaker without an obvious failure.
+**The embedding model won't load, but the bot still answers.** Repair `sharp` with `bun pm trust sharp`, run `bun install`, then restart. Without the model, semantic search falls back to word overlap. Your answers can get weaker without an obvious failure.
 
 **You don't see a QR code.** Check that Chrome is installed and no other process is using the default session folder. Stop the bot, delete `.wwebjs_auth/`, and start again.
 
 **The dashboard prints `DISABLED`.** Set `DASHBOARD_TOKEN` and `DASHBOARD_PORT` in `.env`. You can also leave them empty and run without the dashboard.
 
-**`/` returns `503 frontend_not_built`.** Run `npm run build:dashboard`, then restart the bot so it can serve `src/dashboard/dist/index.html`.
+**`/` returns `503 frontend_not_built`.** Run `bun run build:dashboard`, then restart the bot so it can serve `src/dashboard/dist/index.html`.
 
 **A customer gets no reply.** Check `logs/human_needed.txt` and `logs/errors.txt`. The human-needed path may have paused the reply deliberately.
 

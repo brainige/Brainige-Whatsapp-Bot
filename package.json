@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node bot.js",
-    "test": "node test/smoke_test.js && node test/knowledge_durability_test.js && node test/settings_durability_test.js && node test/backup_durability_test.js && npm run test:dashboard && node test/dashboard_frontend_test.mjs && npm run test:dashboard:browser && node test/dashboard_fullstack_browser_test.mjs && node test/boot_test.js && node test/handler_test.js && node test/workflow_test.js && node test/reliability_test.js && node test/core_test.js && node test/scoring_test.js && node test/hardening_test.js && node test/sendguard_test.js && node test/efficiency_test.js && node test/language_test.js && node test/media_test.js && node test/handoff_test.js && node test/reviewbatch_test.js && node test/misses_test.js",
+    "test": "node test/smoke_test.js && node test/knowledge_durability_test.js && node test/settings_durability_test.js && node test/backup_durability_test.js && bun run test:dashboard && node test/dashboard_frontend_test.mjs && bun run test:dashboard:browser && node test/dashboard_fullstack_browser_test.mjs && node test/boot_test.js && node test/handler_test.js && node test/workflow_test.js && node test/reliability_test.js && node test/core_test.js && node test/scoring_test.js && node test/hardening_test.js && node test/sendguard_test.js && node test/efficiency_test.js && node test/language_test.js && node test/media_test.js && node test/handoff_test.js && node test/reviewbatch_test.js && node test/misses_test.js",
     "test:reliability": "node test/reliability_test.js",
     "test:core": "node test/core_test.js",
     "test:scoring": "node test/scoring_test.js",
@@ -26,9 +26,9 @@
     "test:backup:durability": "node test/backup_durability_test.js",
     "test:dashboard": "node test/dashboard_test.js && node test/dashboard_data_test.js && node test/dashboard_events_test.js && node test/dashboard_admin_test.js && node test/dashboard_server_live_test.js && node test/dashboard_parity_test.js",
     "test:dashboard:frontend": "node test/dashboard_frontend_test.mjs",
-    "test:dashboard:browser": "npm run build:dashboard && node test/dashboard_frontend_browser_test.mjs",
+    "test:dashboard:browser": "bun run build:dashboard && node test/dashboard_frontend_browser_test.mjs",
     "test:dashboard:performance": "node test/dashboard_frontend_performance_test.mjs",
-    "test:dashboard:fullstack": "npm run build:dashboard && node test/dashboard_fullstack_browser_test.mjs",
+    "test:dashboard:fullstack": "bun run build:dashboard && node test/dashboard_fullstack_browser_test.mjs",
     "dev:dashboard": "vite src/dashboard/web --host 127.0.0.1 --port 7801",
     "build:dashboard": "vite build src/dashboard/web"
   },
@@ -53,5 +53,8 @@
   "devDependencies": {
     "@vitejs/plugin-react": "^6.1.2",
     "vite": "^8.3.5"
-  }
+  },
+  "trustedDependencies": [
+    "sharp"
+  ]
 }
