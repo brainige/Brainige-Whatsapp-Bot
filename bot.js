@@ -91,6 +91,8 @@ const { sleep } = require("./src/util")
 function createAndBindClient() {
     const client = new Client({
         authStrategy: new LocalAuth(),
+        // A measured cold start emitted its first QR after ~85s; the 30s default aborts before QR setup.
+        authTimeoutMs: 180000,
         puppeteer: {
             headless: true,
             protocolTimeout: 180000,   // never let a hung WhatsApp-Web call wedge the automation layer

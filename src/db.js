@@ -35,12 +35,11 @@ const knowledgeDB = (() => {
     // rather than serve a mixed brain. knowledge.json is never touched, so
     // nothing is lost — restart once the lock clears.
     //
-    // If knowledge.db and knowledge.json are exactly similar, no rebuild:
-    // the wipe+rebuild only happens when knowledge.json's CONTENT hash or
-    // the table's row count no longer match the fingerprint of the last build
-    // (stored in the meta table). On a warm boot the rebuild is skipped.
-    // boot the table is provably identical to the JSON — the rebuild is
-    // skipped entirely and startup drops from seconds to milliseconds.
+    // Hash + row count are ONLY a conservative pre-wipe check. A mismatch
+    // wipes early; a match keeps the rows until buildKnowledgeDB() verifies
+    // the source-owned message/reply/vector projection. Hash + count alone
+    // never proves equality, so uses/embedding-only changes stay cheap while
+    // same-count source tampering is repaired before the warm skip.
     const fs = require("fs-extra")
     const { sha256File } = require("./util")
     const fatal = (e) => {

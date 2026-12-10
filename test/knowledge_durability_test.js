@@ -10,7 +10,10 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "brainige-knowledge-durabilit
 let db
 let checks = 0
 function test(name, fn) { fn(); checks++; console.log(`ok ${checks} - ${name}`) }
-async function testAsync(name, fn) { await fn(); checks++; console.log(`ok ${checks} - ${name}`) }
+async function testAsync(name, fn) {
+    if (process.env.KD_FILTER && !name.includes(process.env.KD_FILTER)) return
+    await fn(); checks++; console.log(`ok ${checks} - ${name}`)
+}
 
 async function main() {
     process.chdir(root)
@@ -107,6 +110,23 @@ async function main() {
             return original.call(this, source, destination, ...args)
         }
         return () => { fs.moveSync = original }
+    }
+
+    async function captureBuildLogs() {
+        const logs = []
+        const original = console.log
+        console.log = (...args) => logs.push(args.join(" "))
+        try { await knowledge.buildKnowledgeDB() }
+        finally { console.log = original }
+        return logs
+    }
+
+    async function seedWarmEntry() {
+        resetFixture()
+        state.knowledge.entries = [{ message: "Warm projection question", reply: "Warm projection answer" }]
+        knowledge.saveKnowledgeJSON(state.knowledge)
+        await knowledge.buildKnowledgeDB()
+        return db.knowledgeDB.prepare("SELECT id, message, reply, vector, embedding, uses FROM knowledge").get()
     }
 
     await testAsync("saveKnowledgeJSON reports a successful durable replacement", async () => {
@@ -271,6 +291,97 @@ async function main() {
         assert.equal(cleaned.reply.includes("Cleaned"), true)
         assert.equal(entryCount(), 0)
         assert.equal(JSON.parse(fs.readFileSync(config.PATHS.KNOWLEDGE, "utf8")).entries.length, 0)
+    })
+
+    await testAsync("F05 malformed entries stay loud while valid knowledge remains usable", async () => {
+        resetFixture()
+        knowledge.drainStartupNotices()
+        const validEntry = { message: "Mixed valid question", reply: "Mixed valid answer" }
+        const raw = JSON.stringify({ entries: [null, { message: 42, reply: "wrong type" }, validEntry, { message: "", reply: "blank" }] })
+        fs.writeFileSync(config.PATHS.KNOWLEDGE, raw)
+        await knowledge.buildKnowledgeDB()
+        assert.equal(entryCount(), 1)
+        assert.equal(fs.readFileSync(config.PATHS.KNOWLEDGE, "utf8"), raw)
+        assert.deepEqual(state.knowledge.entries, [validEntry])
+        const found = await knowledge.findBestReply(validEntry.message, "durability_user")
+        assert.equal(found.reply, validEntry.reply)
+        assert.equal(knowledge.drainStartupNotices().some(n => /invalid knowledge entr/i.test(n)), true)
+        const corrected = await admin.executeDashboardCommand("!correct Mixed valid question|Corrected mixed answer")
+        assert.equal(corrected.handled, true)
+        assert.equal(state.knowledge.entries[0].reply, "Corrected mixed answer")
+    })
+
+    await testAsync("F06 same-count reply tampering forces rebuild", async () => {
+        const row = await seedWarmEntry()
+        db.knowledgeDB.prepare("UPDATE knowledge SET reply = ? WHERE id = ?").run("Tampered warm reply", row.id)
+        const logs = await captureBuildLogs()
+        assert.equal(logs.some(l => l.includes("Rebuilding")), true)
+        assert.equal(db.knowledgeDB.prepare("SELECT reply FROM knowledge WHERE message = ?").get(row.message).reply, row.reply)
+    })
+
+    await testAsync("F06 same-count message tampering forces rebuild", async () => {
+        const row = await seedWarmEntry()
+        db.knowledgeDB.prepare("UPDATE knowledge SET message = ? WHERE id = ?").run("tampered warm projection key", row.id)
+        const logs = await captureBuildLogs()
+        assert.equal(logs.some(l => l.includes("Rebuilding")), true)
+        assert.equal(db.knowledgeDB.prepare("SELECT COUNT(*) AS c FROM knowledge WHERE message = ?").get(row.message).c, 1)
+        assert.equal(db.knowledgeDB.prepare("SELECT COUNT(*) AS c FROM knowledge WHERE message = ?").get("tampered warm projection key").c, 0)
+    })
+
+    await testAsync("F06 same-count vector tampering forces rebuild", async () => {
+        const row = await seedWarmEntry()
+        db.knowledgeDB.prepare("UPDATE knowledge SET vector = ? WHERE id = ?").run("{}", row.id)
+        const logs = await captureBuildLogs()
+        assert.equal(logs.some(l => l.includes("Rebuilding")), true)
+        assert.equal(db.knowledgeDB.prepare("SELECT vector FROM knowledge WHERE message = ?").get(row.message).vector, row.vector)
+    })
+
+    await testAsync("F06 uses and embedding changes keep warm skip", async () => {
+        const row = await seedWarmEntry()
+        const embedding = Buffer.from([7, 8, 9])
+        db.knowledgeDB.prepare("UPDATE knowledge SET uses = 91, embedding = ? WHERE id = ?").run(embedding, row.id)
+        const logs = await captureBuildLogs()
+        assert.equal(logs.some(l => l.includes("skipping the rebuild")), true)
+        const after = db.knowledgeDB.prepare("SELECT uses, embedding FROM knowledge WHERE id = ?").get(row.id)
+        assert.equal(after.uses, 91)
+        assert.equal(after.embedding.equals(embedding), true)
+    })
+
+    await testAsync("F29 failed insert cannot certify or warm-skip an incomplete rebuild", async () => {
+        resetFixture()
+        state.knowledge.entries = [
+            { message: "Rebuild first valid question", reply: "Rebuild first valid answer" },
+            { message: "Rebuild second valid question", reply: "Rebuild second valid answer" }
+        ]
+        knowledge.saveKnowledgeJSON(state.knowledge)
+        const originalPrepare = db.knowledgeDB.prepare
+        let insertCalls = 0
+        db.knowledgeDB.prepare = function (sql, ...args) {
+            const statement = originalPrepare.call(db.knowledgeDB, sql, ...args)
+            if (String(sql).includes("INSERT OR IGNORE INTO knowledge(message, reply, vector, embedding)")) {
+                const originalRun = statement.run
+                statement.run = function (...runArgs) {
+                    insertCalls++
+                    if (insertCalls % 2 === 0) throw new Error("synthetic second rebuild insert failure")
+                    return originalRun.apply(statement, runArgs)
+                }
+            }
+            return statement
+        }
+        try {
+            await knowledge.buildKnowledgeDB()
+            assert.equal(entryCount(), 1)
+            assert.equal(state.knowledgeCache.length, 1)
+            const secondLogs = await captureBuildLogs()
+            assert.equal(secondLogs.some(l => l.includes("Rebuilding")), true)
+            assert.equal(entryCount(), 1)
+            assert.equal(db.knowledgeDB.prepare("SELECT value FROM meta WHERE key = 'build_hash'").get(), undefined)
+        } finally {
+            db.knowledgeDB.prepare = originalPrepare
+        }
+        await knowledge.buildKnowledgeDB()
+        assert.equal(entryCount(), 2)
+        assert.equal(!!db.knowledgeDB.prepare("SELECT value FROM meta WHERE key = 'build_hash'").get(), true)
     })
 }
 

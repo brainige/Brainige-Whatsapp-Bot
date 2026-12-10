@@ -72,6 +72,17 @@ async function main() {
     // Isolate the URL decision: unrelated human-needed rules must not make the
     // safe-link positive control silent for a different reason.
     require("../src/humanNeeded").needsHumanFull = async () => ({ hit: false, layer: null, label: null })
+    const knowledge = require("../src/knowledge")
+    const actualFindBestReply = knowledge.findBestReply
+    let matchBehavior = (...args) => actualFindBestReply(...args)
+    knowledge.findBestReply = (...args) => matchBehavior(...args)
+    const knowledgeHitCalls = []
+    knowledge.bumpKnowledgeHit = (id) => { knowledgeHitCalls.push(id) }
+    const learnCalls = []
+    knowledge.learn = async (...args) => { learnCalls.push(args); return true }
+    const llm = require("../src/llm")
+    let llmBehavior = async () => ({ text: null, latency: 0, needsHuman: false })
+    llm.callLLM = (...args) => llmBehavior(...args)
 
     const handler = require("../src/handler")
 
@@ -132,6 +143,67 @@ async function main() {
         check("safe-link positive control still reaches the normal quick reply",
             queueReplies.length === beforeSafeControl + 1)
     } finally {
+        sendGuard.guardCustomerReply = originalGuardCustomerReply
+    }
+
+    // ── P1 F-04: dry-run has no real post-send effects ──
+    console.log("── dry-run → no counters, knowledge hits, or learning ──")
+    const dryRunReplies = []
+    const makeDryRunMessage = (id, body) => ({
+        id: { _serialized: id }, body, fromMe: false, from: TEST_USER,
+        hasMedia: false, type: "chat", hasQuotedMsg: false,
+        reply: async (text) => { dryRunReplies.push(text); return { id: { _serialized: id + "_SENT" } } },
+        getChat: async () => ({ name: null }), getQuotedMessage: async () => null
+    })
+    const previousDryRun = !!state.settings.dryRun
+    const previousLlmAvailable = state.llmAvailable
+    const totals = state.settings.digestState.totals
+    sendGuard.guardCustomerReply = (chatId, text, run) => run()
+    try {
+        state.llmAvailable = false
+        state.settings.dryRun = true
+        const quickBefore = totals.quickReplies || 0
+        await handler.onMessage(makeDryRunMessage("TEST_DRY_QUICK", "thank you"))
+        check("dry-run quick reply does not increment quickReplies", (totals.quickReplies || 0) === quickBefore)
+        state.settings.dryRun = false
+        const quickPositiveBefore = totals.quickReplies || 0
+        await handler.onMessage(makeDryRunMessage("TEST_LIVE_QUICK", "thank you"))
+        check("real quick reply positive control increments once", (totals.quickReplies || 0) === quickPositiveBefore + 1)
+
+        matchBehavior = async () => ({ reply: "Synthetic KB dry-run answer", id: 12345, hybridScore: 0.95, rawScore: 0.95, uses: 0, inputEmb: null, debugTop3: null })
+        state.settings.dryRun = true
+        const kbBefore = totals.kbReplies || 0
+        const hitsBefore = knowledgeHitCalls.length
+        await handler.onMessage(makeDryRunMessage("TEST_DRY_KB", "dry run kb question"))
+        check("dry-run KB reply does not increment kbReplies", (totals.kbReplies || 0) === kbBefore)
+        check("dry-run KB reply does not increment knowledge uses", knowledgeHitCalls.length === hitsBefore)
+        state.settings.dryRun = false
+        const kbPositiveBefore = totals.kbReplies || 0
+        const hitPositiveBefore = knowledgeHitCalls.length
+        await handler.onMessage(makeDryRunMessage("TEST_LIVE_KB", "dry run kb question"))
+        check("real KB reply positive control increments kbReplies once", (totals.kbReplies || 0) === kbPositiveBefore + 1)
+        check("real KB reply positive control increments knowledge uses once", knowledgeHitCalls.length === hitPositiveBefore + 1)
+
+        matchBehavior = async () => ({ reply: null, id: null, hybridScore: 0, rawScore: 0, uses: 0, inputEmb: null, debugTop3: null })
+        llmBehavior = async () => ({ text: "Synthetic LLM dry-run answer", latency: 1, needsHuman: false })
+        state.llmAvailable = true
+        state.settings.dryRun = true
+        const llmBefore = totals.llmReplies || 0
+        const learnBefore = learnCalls.length
+        await handler.onMessage(makeDryRunMessage("TEST_DRY_LLM", "dry run completely unmatched chatter"))
+        check("dry-run LLM reply does not increment llmReplies", (totals.llmReplies || 0) === llmBefore)
+        check("dry-run LLM reply does not trigger learning", learnCalls.length === learnBefore)
+        state.settings.dryRun = false
+        const llmPositiveBefore = totals.llmReplies || 0
+        const learnPositiveBefore = learnCalls.length
+        await handler.onMessage(makeDryRunMessage("TEST_LIVE_LLM", "dry run completely unmatched chatter"))
+        check("real LLM reply positive control increments llmReplies once", (totals.llmReplies || 0) === llmPositiveBefore + 1)
+        check("real LLM reply positive control triggers learning once", learnCalls.length === learnPositiveBefore + 1)
+    } finally {
+        state.settings.dryRun = previousDryRun
+        state.llmAvailable = previousLlmAvailable
+        matchBehavior = (...args) => actualFindBestReply(...args)
+        llmBehavior = async () => ({ text: null, latency: 0, needsHuman: false })
         sendGuard.guardCustomerReply = originalGuardCustomerReply
     }
 

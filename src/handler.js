@@ -605,7 +605,8 @@ async function onMessage(message) {
             if (dryRunMode()) {
                 console.log(`🧪 DRY-RUN — would send to ${getNumber(user)}:\n${fullReply}`)
                 logAdminActivity(`[DRY-RUN] to ${getNumber(user)}: ${fullReply}`)
-                if (opts && opts.onSent) opts.onSent()
+                // Preview only: no real reply happened, so no success counter,
+                // knowledge-use increment, or LLM learning callback may run.
                 return null
             }
             preRegisterBotText(fullReply)
@@ -694,9 +695,9 @@ async function onMessage(message) {
                     const finalScore = fuseConfidence(matchResult.hybridScore, intentResult.intentWeight)
                     if (finalScore >= THRESHOLD_MEDIUM && (activeCtx || intent === "help" || intent === "question") && matchResult.reply) {   // F2
                         const personalized = composePersonalizedReply(matchResult.reply, profile, matchResult.uses, lang)
-                        await sendOrDryRun(`QUICK REPLY : ${personalized}`)
-                        bumpDigest("kbReplies")
-                        bumpKnowledgeHit(matchResult.id)
+                        await sendOrDryRun(`QUICK REPLY : ${personalized}`, {
+                            onSent: () => { bumpDigest("kbReplies"); bumpKnowledgeHit(matchResult.id) }
+                        })
                     }
                 }
                 break

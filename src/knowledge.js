@@ -107,106 +107,173 @@ function knowledgeJsonChanged() {
     } catch (e) { return false }
 }
 
+/* Build the exact source-owned DB projection once and reuse it for warm
+   verification and replacement. Structural rejects leave the live list safe
+   for admin/search use, but are never silently rewritten back to the JSON. */
+function makeKnowledgeProjection(entries) {
+    const liveEntries = []
+    const expectedRows = []
+    const invalidIndexes = []
+    const seen = new Set()
+    let skipped = 0
+    let duplicateCount = 0
+
+    for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]
+        if (!entry || typeof entry !== "object" ||
+            typeof entry.message !== "string" || entry.message.trim().length === 0 ||
+            typeof entry.reply !== "string" || entry.reply.trim().length === 0) {
+            invalidIndexes.push(i + 1)   // human-readable entry number, no private content logged
+            continue
+        }
+
+        liveEntries.push({ message: entry.message, reply: entry.reply })
+        const cleanedMsg = canonicalize(entry.message.trim())
+        const cleanedReply = entry.reply.trim()
+        if (cleanedMsg.length < 2 || cleanedReply.length < 2) { skipped++; continue }
+        if (isGarbage(cleanedMsg) || isGarbage(cleanedReply)) { skipped++; continue }
+        if (isFiller(cleanedReply)) { skipped++; continue }
+        const normMsg = normalize(cleanedMsg)
+        if (seen.has(normMsg)) { duplicateCount++; continue }   // first eligible entry wins
+        seen.add(normMsg)
+        expectedRows.push({
+            message: normMsg,
+            reply: cleanedReply,
+            vector: JSON.stringify(buildVector(normMsg))
+        })
+    }
+    return { liveEntries, expectedRows, invalidIndexes, skipped, duplicateCount }
+}
+
+/* uses and embedding are deliberately excluded: reply hits and asynchronous
+   embedding fills are normal runtime changes, not a different source brain. */
+function knowledgeRowsMatch(actualRows, expectedRows) {
+    if (!Array.isArray(actualRows) || actualRows.length !== expectedRows.length) return false
+    const actualByMessage = new Map()
+    for (const row of actualRows) {
+        if (!row || actualByMessage.has(row.message)) return false
+        actualByMessage.set(row.message, row)
+    }
+    for (const expected of expectedRows) {
+        const actual = actualByMessage.get(expected.message)
+        if (!actual || actual.reply !== expected.reply || actual.vector !== expected.vector) return false
+    }
+    return true
+}
+
+function readKnowledgeSourceRows() {
+    return knowledgeDB.prepare("SELECT message, reply, vector FROM knowledge").all()
+}
+
 /* ── rebuild knowledge.db from knowledge.json (startup) ── */
 async function buildKnowledgeDB() {
     // Protect the source of truth BEFORE anything else.
     const prot = startupProtectKnowledge()
     if (prot.notice) queueStartupNotice(prot.notice)
 
-    // If knowledge.db and .json are exactly similar then no rebuild — skip
-    // ONLY when the meta fingerprint PROVES the table
-    // already matches knowledge.json — the file's content hash AND the row
-    // count are unchanged since the last completed build. The check is
-    // dynamic (not a boot-time flag), so a mid-session call after a commit
-    // or a hand-edit still rebuilds exactly as before. db.js already wiped
-    // the table at boot whenever the fingerprint was stale, so a warm boot
-    // lands here with a matching table and just refreshes the in-memory
-    // cache — startup drops from seconds to milliseconds.
-    // Parse the SAME disk snapshot that is hashed. This also refreshes live
-    // state on a warm skip, so a later commit cannot overwrite hand-edits.
+    // Parse the SAME disk snapshot that is hashed, then derive one exact
+    // projection for live state, warm verification, and replacement.
     const fs = require("fs-extra")
     const crypto = require("crypto")
-    let fileHashNow = null, metaHash = null, metaCount = null, rowsNow = null
+    let fileHashNow = null, metaHash = null, metaCount = null, rowCountNow = null, projection = null
     try {
         const rawKnowledge = fs.readFileSync(PATHS.KNOWLEDGE, "utf8")
         fileHashNow = crypto.createHash("sha256").update(rawKnowledge).digest("hex")
         const diskKnowledge = JSON.parse(rawKnowledge)
         if (!diskKnowledge || !Array.isArray(diskKnowledge.entries)) throw new Error("knowledge.json must contain an entries array")
+        projection = makeKnowledgeProjection(diskKnowledge.entries)
         if (!state.knowledge) state.knowledge = { entries: [] }
-        state.knowledge.entries = diskKnowledge.entries
+        state.knowledge.entries = projection.liveEntries
     } catch (e) {
         logError("knowledge.buildKnowledgeDB", "knowledge.json reload failed", e)
         queueStartupNotice(`🚨 knowledge.json could not be reloaded: ${e.message}`)
         throw e
     }
+
+    for (const entryNumber of projection.invalidIndexes) {
+        logError("knowledge.buildKnowledgeDB", `invalid knowledge.json entry #${entryNumber} skipped; expected nonblank string message and reply`, undefined, { quiet: true })
+    }
+    if (projection.invalidIndexes.length > 0) {
+        const listed = projection.invalidIndexes.slice(0, 12).join(", ")
+        const more = projection.invalidIndexes.length > 12 ? ` +${projection.invalidIndexes.length - 12} more` : ""
+        queueStartupNotice(`🚨 ${projection.invalidIndexes.length} invalid knowledge entr${projection.invalidIndexes.length === 1 ? "y" : "ies"} skipped (entry number(s): ${listed}${more}). Valid entries remain active; fix knowledge.json by hand.`)
+    }
+    if (projection.duplicateCount > 0) {
+        logError("knowledge.buildKnowledgeDB", "duplicate normalized key(s) in knowledge.json — only the first eligible entry is kept", undefined, { quiet: true })
+    }
+
     try {
         metaHash = knowledgeDB.prepare("SELECT value FROM meta WHERE key = 'build_hash'").get()
         metaCount = knowledgeDB.prepare("SELECT value FROM meta WHERE key = 'build_count'").get()
-        rowsNow = knowledgeDB.prepare("SELECT COUNT(*) as c FROM knowledge").get().c
+        rowCountNow = knowledgeDB.prepare("SELECT COUNT(*) as c FROM knowledge").get().c
     } catch { }
-    if (fileHashNow && metaHash && metaCount && metaHash.value === fileHashNow && Number(metaCount.value) === rowsNow) {
-        console.log("⚡ knowledge.json unchanged since the last build (fingerprint + row count match) — skipping the rebuild.")
-        refreshKnowledgeCache()
-        knowledgeStamp = fileHashNow
-        return
+
+    if (fileHashNow && metaHash && metaCount && metaHash.value === fileHashNow && Number(metaCount.value) === rowCountNow) {
+        let sourceRows = null
+        try { sourceRows = readKnowledgeSourceRows() } catch { }
+        if (sourceRows && knowledgeRowsMatch(sourceRows, projection.expectedRows)) {
+            console.log("⚡ knowledge.json unchanged and source-owned DB rows match (message + reply + vector) — skipping the rebuild.")
+            refreshKnowledgeCache()
+            knowledgeStamp = fileHashNow
+            return
+        }
+        console.log("⚠️ knowledge.db source-owned content differs from knowledge.json despite hash + row count match — rebuilding.")
     }
 
     console.log("🔄 Rebuilding knowledge.db from knowledge.json...")
 
     const deleteStmt = knowledgeDB.prepare("DELETE FROM knowledge")
+    const deleteMetaStmt = knowledgeDB.prepare("DELETE FROM meta WHERE key IN ('build_hash', 'build_count')")
     const insertStmt = knowledgeDB.prepare(
         "INSERT OR IGNORE INTO knowledge(message, reply, vector, embedding) VALUES(?, ?, ?, ?)"
     )
 
     let inserted = 0
-    let skipped = 0
-    let dupIgnored = 0
+    let insertFailures = 0
     const toEmbed = []
 
     const tx = knowledgeDB.transaction(() => {
-        // A rebuild is replacement, never a merge with rows the owner deleted.
+        // Replacement invalidates old certification before any new insert.
         deleteStmt.run()
-        for (const e of state.knowledge.entries) {
-            if (!e.message || !e.reply) continue
-            const cleanedMsg = canonicalize(e.message.trim())
-            const cleanedReply = e.reply.trim()
-            if (cleanedMsg.length < 2 || cleanedReply.length < 2) { skipped++; continue }
-            if (isGarbage(cleanedMsg) || isGarbage(cleanedReply)) { skipped++; continue }
-            if (isFiller(cleanedReply)) { skipped++; continue }
-            const normMsg = normalize(cleanedMsg)
-            const vec = buildVector(normMsg)
+        deleteMetaStmt.run()
+        for (const row of projection.expectedRows) {
             try {
-                const info = insertStmt.run(normMsg, cleanedReply, JSON.stringify(vec), null)
-                if (info.changes > 0) {
-                    toEmbed.push(normMsg)
+                const info = insertStmt.run(row.message, row.reply, row.vector, null)
+                if (info.changes === 1) {
+                    toEmbed.push(row.message)
                     inserted++
                 } else {
-                    dupIgnored++
-                    logError("knowledge.buildKnowledgeDB", "duplicate normalized key in knowledge.json — only the first entry is kept", undefined, { quiet: true })
+                    // Projection already removed duplicates. An unexpected no-op
+                    // is a failed insert, not proof of a duplicate.
+                    insertFailures++
+                    logError("knowledge.buildKnowledgeDB", "insert made no change after duplicate projection; rebuild is unverified", undefined, { quiet: true })
                 }
-            } catch (e) { logError("knowledge.buildKnowledgeDB", "insert failed for one entry", e, { quiet: true }) }
+            } catch (e) {
+                insertFailures++
+                logError("knowledge.buildKnowledgeDB", "insert failed for one entry; rebuild is unverified", e, { quiet: true })
+            }
         }
     })
 
     tx()
     refreshKnowledgeCache()
-    const total = knowledgeDB.prepare("SELECT COUNT(*) as c FROM knowledge").get().c
-    console.log(`📚 DB built — ${inserted} entries inserted, ${skipped} skipped, ${dupIgnored} duplicate key(s) ignored | Total: ${total}`)
-    const verified = total === inserted
+    const actualRows = readKnowledgeSourceRows()
+    const total = actualRows.length
+    console.log(`📚 DB built — ${inserted} entries inserted, ${projection.skipped} quality skip(s), ${projection.invalidIndexes.length} invalid entr${projection.invalidIndexes.length === 1 ? "y" : "ies"}, ${projection.duplicateCount} duplicate key(s) ignored, ${insertFailures} insert failure(s) | Total: ${total}`)
+    const verified = insertFailures === 0 && knowledgeRowsMatch(actualRows, projection.expectedRows)
     if (!verified) {
-        const msg = `🚨 knowledge.db rebuild mismatch: inserted ${inserted} but the table holds ${total}. Check memory/knowledge.json for malformed entries.`
+        const msg = `🚨 knowledge.db rebuild could not be verified (${insertFailures} insert failure(s), ${total}/${projection.expectedRows.length} projected row(s)); fingerprint NOT written. Successfully inserted valid rows remain usable.`
         console.error(msg)
-        logError("knowledge.buildKnowledgeDB", "post-rebuild count mismatch", new Error(`inserted=${inserted} total=${total}`))
+        logError("knowledge.buildKnowledgeDB", "post-rebuild source-row verification failed", new Error(msg))
         queueStartupNotice(msg)
     }
-    if (dupIgnored > 0) {
-        const msg = `⚠️ knowledge.json contains ${dupIgnored} duplicate question(s) after normalization — only the first of each is in the brain.`
+    if (projection.duplicateCount > 0) {
+        const msg = `⚠️ knowledge.json contains ${projection.duplicateCount} duplicate question(s) after normalization — only the first eligible entry is in the brain.`
         console.error(msg)
         queueStartupNotice(msg)
     }
 
-    // Certify only a verified rebuild of the same disk snapshot. If the owner
-    // edits the file mid-build, leave the stamp dirty so the next boot/reconnect retries.
+    // Certify only a complete source-row match of the same disk snapshot.
     let finalHash = null
     try { finalHash = sha256File(PATHS.KNOWLEDGE) } catch (e) {
         logError("knowledge.buildKnowledgeDB", "final knowledge.json hash failed", e, { quiet: true })
@@ -214,12 +281,17 @@ async function buildKnowledgeDB() {
     const fileStable = finalHash !== null && finalHash === fileHashNow
     if (verified && fileStable) {
         try {
-            knowledgeDB.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('build_hash', ?)").run(finalHash)
-            knowledgeDB.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('build_count', ?)").run(String(total))
+            const certifyTx = knowledgeDB.transaction(() => {
+                knowledgeDB.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('build_hash', ?)").run(finalHash)
+                knowledgeDB.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('build_count', ?)").run(String(total))
+            })
+            certifyTx()
             knowledgeStamp = finalHash
         } catch (e) {
             knowledgeStamp = null
-            logError("knowledge.buildKnowledgeDB", "build fingerprint write failed (next boot will simply rebuild)", e, { quiet: true })
+            try { deleteMetaStmt.run() } catch { }
+            logError("knowledge.buildKnowledgeDB", "build certification failed; fingerprint metadata invalidated", e, { quiet: true })
+            queueStartupNotice("🚨 knowledge.db certification failed; the next boot/reconnect will verify or rebuild instead of trusting partial metadata.")
         }
     } else {
         knowledgeStamp = null
