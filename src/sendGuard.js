@@ -28,6 +28,7 @@ let knobs = {
     capWindowMs: SEND_CAP_WINDOW_MS,
     queueMaxAgeMs: SEND_QUEUE_MAX_AGE_MS,
     identicalHourCap: IDENTICAL_TEXT_HOUR_CAP,
+    sendFailureRetryMs: 5000,   // one retry only; tests inject a few milliseconds
 }
 function init(overrides) { if (overrides) Object.assign(knobs, overrides) }
 
@@ -65,11 +66,22 @@ function identicalQueuedCount(chatId, text) {
     const k = identKey(chatId, text)
     return pending.filter(t => identKey(t.chatId, t.text) === k).length
 }
-function recordIdentical(chatId, text) {
+function recordIdentical(chatId, text, sentAt) {
     const k = identKey(chatId, text)
     const arr = identicalLog.get(k) || []
-    arr.push(Date.now())
+    arr.push(sentAt)
     identicalLog.set(k, arr)
+}
+function rollbackSendAccounting(task, sentAt) {
+    const sendIndex = sendTimes.lastIndexOf(sentAt)
+    if (sendIndex >= 0) sendTimes.splice(sendIndex, 1)
+    lastSendAt = sendTimes.length ? sendTimes[sendTimes.length - 1] : 0
+    const k = identKey(task.chatId, task.text)
+    const arr = identicalLog.get(k) || []
+    const identicalIndex = arr.lastIndexOf(sentAt)
+    if (identicalIndex >= 0) arr.splice(identicalIndex, 1)
+    if (arr.length) identicalLog.set(k, arr)
+    else identicalLog.delete(k)
 }
 
 function taskAuthorized(task) {
@@ -118,10 +130,32 @@ async function pump() {
                 continue
             }
             pending.shift()
-            lastSendAt = Date.now()
-            sendTimes.push(lastSendAt)
-            recordIdentical(task.chatId, task.text)
-            try { await task.run() } catch (e) { logError("sendGuard.pump", "one queued reply failed to send", e) }
+            const sentAt = Date.now()
+            lastSendAt = sentAt
+            sendTimes.push(sentAt)
+            recordIdentical(task.chatId, task.text, sentAt)
+            try {
+                await task.run()
+            } catch (firstError) {
+                // Owner policy: report the first failure, retry once, then
+                // report the final failure. A rejection can happen after the
+                // library accepted a message, so duplicate risk is explicit.
+                logError("sendGuard.pump", "queued reply failed on its first attempt; retrying once", firstError)
+                reportDrop({ chatId: task.chatId, text: task.text, reason: "send_retry", error: firstError.message })
+                if (knobs.sendFailureRetryMs > 0) await sleep(knobs.sendFailureRetryMs)
+                if (!taskAuthorized(task)) {
+                    rollbackSendAccounting(task, sentAt)
+                    reportDrop({ chatId: task.chatId, text: task.text, reason: "authorization_revoked" })
+                    continue
+                }
+                try {
+                    await task.run()
+                } catch (finalError) {
+                    rollbackSendAccounting(task, sentAt)
+                    logError("sendGuard.pump", "queued reply failed again; dropping after one retry", finalError)
+                    reportDrop({ chatId: task.chatId, text: task.text, reason: "send_failed", error: finalError.message })
+                }
+            }
         }
     } finally {
         pumping = false

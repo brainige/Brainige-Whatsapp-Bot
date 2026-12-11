@@ -40,9 +40,9 @@ function bumpDigestHandoff() {
     } catch (e) { logError("digest.bumpDigestHandoff", "handoff counter failed", e) }
 }
 
-/* Counts bot replies the send guard suppressed (identical-text) or
-   dropped (over the hourly cap + too old in the queue) — the daily digest shows
-   the owner exactly which customers got silence. */
+/* Counts bot replies the send guard suppressed (identical-text), dropped
+   (over the hourly cap + too old in the queue), or lost after one real-send
+   retry — the daily digest shows exactly which customers got silence. */
 function bumpDigestSendGuard(kind) {
     try {
         const ds = state.settings.digestState
@@ -80,7 +80,7 @@ function buildDigestText() {
         `Human-needed    : ${Object.values(ds.hnCategories || {}).reduce((s, n) => s + n, 0)}\n` +
         `Paused/DND skips: ${t.pausedSkips || 0}\n` +
         `Owner handoffs  : ${t.handoffs || 0}\n` +
-        `Guarded (H)     : ${t.identicalSuppressed || 0} identical-suppressed / ${t.rateDropped || 0} rate-capped drops\n` +
+        `Guarded (H)     : ${t.identicalSuppressed || 0} identical-suppressed / ${t.rateDropped || 0} rate-capped drops / ${t.sendFailed || 0} send failures\n` +
         `Top HN triggers : ${topHN}\n` +
         `New contacts    : ${(ds.newContacts || []).length}`
     )

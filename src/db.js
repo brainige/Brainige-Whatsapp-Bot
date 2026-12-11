@@ -18,6 +18,17 @@ convoDB.prepare(`
   )
 `).run()
 convoDB.prepare("CREATE INDEX IF NOT EXISTS idx_convo_user_ts ON conversations(user, timestamp)").run()
+// Durable pending admin alerts. Rows are deleted only after a real delivery;
+// bounded category/id reads keep pending volume on disk instead of in RAM.
+convoDB.prepare(`
+  CREATE TABLE IF NOT EXISTS notification_queue(
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    text     TEXT NOT NULL,
+    ts       INTEGER NOT NULL
+  )
+`).run()
+convoDB.prepare("CREATE INDEX IF NOT EXISTS idx_notification_queue_category_id ON notification_queue(category, id)").run()
 
 let _knowledgeNeedsRebuild = true
 const knowledgeDB = (() => {
@@ -118,6 +129,40 @@ const reviewFindByQuestionStmt = reviewDB.prepare("SELECT id FROM pending WHERE 
 const reviewInsertStmt = reviewDB.prepare(
     "INSERT INTO pending(question, answer, context, timestamp) VALUES(?, ?, ?, ?)"
 )
+const notificationAddStmt = convoDB.prepare("INSERT INTO notification_queue(category, text, ts) VALUES(?, ?, ?)")
+const notificationCategoriesStmt = convoDB.prepare("SELECT DISTINCT category FROM notification_queue ORDER BY category")
+const notificationNextStmt = convoDB.prepare("SELECT id, category, text, ts FROM notification_queue WHERE category = ? ORDER BY id ASC LIMIT ?")
+const notificationDeleteStmt = convoDB.prepare("DELETE FROM notification_queue WHERE id = ?")
+const notificationCountAllStmt = convoDB.prepare("SELECT COUNT(*) AS c FROM notification_queue")
+const notificationCountCategoryStmt = convoDB.prepare("SELECT COUNT(*) AS c FROM notification_queue WHERE category = ?")
+
+function notificationAdd(category, text) {
+    const value = String(text == null ? "" : text)
+    if (!value.trim()) return null
+    return notificationAddStmt.run(String(category || "General"), value, Date.now()).lastInsertRowid
+}
+function notificationCategories() {
+    return notificationCategoriesStmt.all().map(row => row.category)
+}
+function notificationNext(category, limit) {
+    const bounded = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 50))
+    return notificationNextStmt.all(category, bounded)
+}
+function notificationDelete(ids) {
+    const unique = [...new Set((ids || []).filter(id => Number.isSafeInteger(id) && id > 0))]
+    if (!unique.length) return 0
+    const tx = convoDB.transaction(() => {
+        let removed = 0
+        for (const id of unique) removed += notificationDeleteStmt.run(id).changes
+        return removed
+    })
+    return tx()
+}
+function notificationPendingCount(category) {
+    return category === undefined
+        ? notificationCountAllStmt.get().c
+        : notificationCountCategoryStmt.get(category).c
+}
 
 function reviewQueueCount() {
     try { return reviewDB.prepare("SELECT COUNT(*) as c FROM pending").get().c } catch { return 0 }
@@ -161,5 +206,6 @@ module.exports = {
     convoDB, knowledgeDB, reviewDB,
     getKnowledgeNeedsRebuild,
     reviewQueueCount, reviewNext, reviewAdd, reviewDelete,
+    notificationAdd, notificationCategories, notificationNext, notificationDelete, notificationPendingCount,
     saveConversation, closeAllDatabases
 }

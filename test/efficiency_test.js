@@ -329,6 +329,17 @@ async function main() {
     check("auth timeout belongs to Client options, not Puppeteer",
         puppeteerOptionsAt >= 0 && puppeteerArgsAt > puppeteerOptionsAt &&
         !botSrc.slice(puppeteerOptionsAt, puppeteerArgsAt).includes("authTimeoutMs"))
+    const startupWatchdogAt = botSrc.indexOf("reconnect.armReadyWatchdog(false)")
+    const initialInitializeAt = botSrc.indexOf("await initialClient.initialize()")
+    check("initial startup watchdog is armed before initialize",
+        startupWatchdogAt >= 0 && initialInitializeAt > startupWatchdogAt)
+    const dashboardStartAt = botSrc.indexOf("await dashboard.start()")
+    const initialClientAt = botSrc.indexOf("const initialClient = createAndBindClient()")
+    check("bot awaits dashboard startup before creating the WhatsApp client",
+        dashboardStartAt >= 0 && initialClientAt > dashboardStartAt)
+    check("notification ready/shutdown flushes are awaited and shutdown is bounded",
+        botSrc.includes("const flushed = await flushPendingNotices()") &&
+        botSrc.includes("waitForSends: true") && botSrc.includes("await Promise.race([") && botSrc.includes("8500"))
     check("Chrome hardening flags present",
         botSrc.includes("--disable-extensions") && botSrc.includes("--disable-features=Translate,OptimizationHints,MediaRouter"))
     check("puppeteer protocolTimeout set", botSrc.includes("protocolTimeout"))

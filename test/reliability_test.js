@@ -350,6 +350,74 @@ async function main() {
     check("giveUp stops the reconnect chain (clientActive=false)", state.clientActive === false)
     state.clientActive = true
 
+    /* P1 F-07: the watchdog must already be armed when initialize() hangs. */
+    {
+        const hangingClients = []
+        state.reconnectAttempts = 0
+        reconnect.init({
+            state, sleep: async () => { }, notifyAdmin: () => { }, logError: () => { },
+            DESTROY_TIMEOUT_MS: 1, READY_WATCHDOG_MS: 50,
+            createAndBindClient: () => {
+                const client = { initialize: () => new Promise(() => { }), destroy: async () => { } }
+                hangingClients.push(client)
+                state.adminClient = client
+                return client
+            },
+            rebuildIfChanged: async () => { }, onFatal: () => { }
+        })
+        reconnect.attemptReconnect("F07 hanging initialize")
+        await sleep(140)
+        check("watchdog fires DURING a hanging reconnect initialize", hangingClients.length >= 2)
+        reconnect.giveUp("F07 cleanup")
+        state.clientActive = true
+    }
+
+    /* First startup uses the fail-loud path instead of starting retry browsers. */
+    check("startup watchdog API is exported", typeof reconnect.armReadyWatchdog === "function")
+    if (typeof reconnect.armReadyWatchdog === "function") {
+        const startupFatal = []
+        state.reconnectAttempts = 0
+        reconnect.init({
+            state, sleep: async () => { }, notifyAdmin: () => { }, logError: () => { },
+            DESTROY_TIMEOUT_MS: 1, READY_WATCHDOG_MS: 40,
+            createAndBindClient: () => ({ initialize: async () => { }, destroy: async () => { } }),
+            rebuildIfChanged: async () => { }, onFatal: reason => startupFatal.push(reason)
+        })
+        reconnect.armReadyWatchdog(false)
+        await sleep(90)
+        check("first-startup watchdog calls onFatal instead of reconnecting", startupFatal.length === 1)
+        reconnect.giveUp("F07 startup cleanup")
+        state.clientActive = true
+    }
+
+    /* P1 F-08: an old destroy marker must not swallow the fresh client's disconnect. */
+    {
+        const replacements = []
+        const oldClient = { initialize: async () => { }, destroy: async () => { } }
+        state.adminClient = oldClient
+        state.reconnectAttempts = 0
+        reconnect.init({
+            state, sleep: async () => { }, notifyAdmin: () => { }, logError: () => { },
+            DESTROY_TIMEOUT_MS: 1, READY_WATCHDOG_MS: 1000,
+            createAndBindClient: () => {
+                const client = { initialize: async () => { }, destroy: async () => { } }
+                replacements.push(client)
+                state.adminClient = client
+                return client
+            },
+            rebuildIfChanged: async () => { }, onFatal: () => { }
+        })
+        await reconnect.attemptReconnect("F08 replacement")
+        reconnect.onReady()   // the old client's disconnect never arrived
+        const beforeGenuineDisconnect = replacements.length
+        reconnect.onDisconnected("genuine fresh-client disconnect", replacements[0])
+        await sleep(30)
+        check("fresh-client disconnect starts a new reconnect even after old destroy marker",
+            replacements.length === beforeGenuineDisconnect + 1)
+        reconnect.giveUp("F08 cleanup")
+        state.clientActive = true
+    }
+
     /* ═══════════ cleanup: leave the project pristine ═══════════ */
     console.log("\n── cleanup ──")
     try { knowledgeDB.prepare("DELETE FROM knowledge WHERE message LIKE '%testq%'").run() } catch { }

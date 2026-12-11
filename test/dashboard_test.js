@@ -274,8 +274,25 @@ async function main() {
         check("after stop() the port is free again", freed === false)
     }
 
-    /* ── 6. The token must never appear in any output ────────────────── */
-    console.log("\n── 6. Token-leak guard ──")
+    /* ── 6. P1 F-10: start/stop must be serialized ───────────────────── */
+    console.log("\n── 6. start/stop lifecycle race ──")
+    {
+        const d = dashboard.init({ getToken: () => TOKEN, getPort: () => 0, logError: () => { }, graceMs: 50 })
+        let timer = null
+        const settled = await Promise.race([
+            Promise.all([d.start(), d.stop()]).then(() => true),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), 600) })
+        ])
+        clearTimeout(timer)
+        check("start() and stop() both settle when called together", settled === true)
+        check("the serialized lifecycle ends stopped", d.isRunning() === false)
+        const restarted = await d.start()
+        check("the same instance can start cleanly after that stop", restarted.started === true && d.isRunning() === true)
+        await d.stop()
+    }
+
+    /* ── 7. The token must never appear in any output ────────────────── */
+    console.log("\n── 7. Token-leak guard ──")
     {
         const d = dashboard.init({
             getToken: () => TOKEN,

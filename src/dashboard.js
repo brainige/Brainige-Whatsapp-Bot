@@ -599,6 +599,9 @@ function init(opts) {
     const handler = buildHandler(ctx)
     const sockets = new Set()
     let server = null
+    // One operation chain makes start/stop call order deterministic. A stop
+    // cannot detach a server while its start is still awaiting listen().
+    let lifecycle = Promise.resolve()
 
     function attachEvents() {
         if (ctx.listeners.length) return
@@ -627,7 +630,7 @@ function init(opts) {
         ctx.streams.clear()
         ctx.tickets.clear()
     }
-    async function start() {
+    async function startInternal() {
         if (server) return { started: true, already: true }
         const token = String(getToken() == null ? "" : getToken())
         if (!token) {
@@ -668,7 +671,7 @@ function init(opts) {
         console.log(`🎛 Dashboard: http://${HOST}:${bound}`)
         return { started: true, port: bound }
     }
-    async function stop() {
+    async function stopInternal() {
         detachEvents()
         if (!server) {
             if (ctx.readDbs) { ctx.readDbs.close(); ctx.readDbs = null }
@@ -688,6 +691,16 @@ function init(opts) {
         // window as the HTTP sockets; no late request sees a closed database.
         if (ctx.readDbs) { ctx.readDbs.close(); ctx.readDbs = null }
         return { stopped: true }
+    }
+    function start() {
+        const operation = lifecycle.then(startInternal, startInternal)
+        lifecycle = operation.catch(() => { })
+        return operation
+    }
+    function stop() {
+        const operation = lifecycle.then(stopInternal, stopInternal)
+        lifecycle = operation.catch(() => { })
+        return operation
     }
     function isRunning() { return !!server }
     return { start, stop, isRunning }

@@ -38,7 +38,16 @@ const { handleCommand } = require("./admin")
 /* Wire the send guard's drop events → digest counters + a batched admin
    notice. A suppressed/dropped reply means that customer got silence — it is
    always visible to the owner, never silent. */
-sendGuard.initDropLogger(({ chatId, reason }) => {
+sendGuard.initDropLogger(({ chatId, reason, error }) => {
+    if (reason === "send_retry") {
+        notifyAdminBatched("Reply guard", `⚠️ reply to ${getNumber(chatId)} failed; retrying once. ${String(error || "").substring(0, 160)}`)
+        return
+    }
+    if (reason === "send_failed") {
+        bumpDigestSendGuard("sendFailed")
+        notifyAdminBatched("Reply guard", `❌ reply to ${getNumber(chatId)} failed again and was dropped after one retry. ${String(error || "").substring(0, 160)}`)
+        return
+    }
     if (reason === "authorization_revoked") {
         logAdminActivity(`[REPLY CANCELLED] ${getNumber(chatId)} — pause/handoff/block/DND changed before send`)
         notifyAdminBatched("Reply guard", `🛑 reply cancelled for ${getNumber(chatId)} — pause/handoff/block/DND changed before send`)

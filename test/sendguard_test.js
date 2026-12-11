@@ -70,6 +70,8 @@ async function main() {
     const knowledge = require("../src/knowledge")
     knowledge.init({ notifyAdmin: () => { }, notifyAdminBatched: () => { } })
     const { knowledgeDB, reviewDB, convoDB } = require("../src/db")
+    let snapNotifications = null
+    try { snapNotifications = convoDB.prepare("SELECT id, category, text, ts FROM notification_queue").all() } catch { }
     const handler = require("../src/handler")
     const tracking = require("../src/tracking")
 
@@ -197,7 +199,9 @@ async function main() {
     notify.flushPending()
     await sleep(30)
     check("flush coalesces into ONE summary", notices.length === 1)
-    check("summary counts all 3 lines", notices[0].includes("3 in the last") && notices[0].includes("media from 111") && notices[0].includes("media from 333"))
+    const mediaSummary = notices.find(n => n.includes("Media needs you"))
+    check("summary includes all 3 synthetic media lines", !!mediaSummary &&
+        mediaSummary.includes("media from 111") && mediaSummary.includes("media from 222") && mediaSummary.includes("media from 333"))
     notify.notifyAdmin("immediate safety notice TESTH")
     await sleep(30)
     check("immediate notices still go out at once", notices.length === 2 && notices[1].includes("immediate safety notice"))
@@ -211,6 +215,68 @@ async function main() {
     notify.flushPending()
     await sleep(30)
     check("kept lines go out on the next flush", notices.some(n => n.includes("Retry cat")))
+
+    /* ═══════════ P1 F-09: durable, truthful notification delivery ═══════════ */
+    console.log("\n── durable notification delivery and summaries ──")
+    const pendingNotificationTotal = () => typeof notify.pendingNotificationCount === "function" ? notify.pendingNotificationCount() : -1
+    state.adminClient = { getChatById: async () => ({ sendMessage: async () => { throw new Error("async admin send rejection") } }) }
+    const beforeAsyncImmediate = pendingNotificationTotal()
+    const asyncImmediateResult = await notify.notifyAdmin("TESTH async immediate failure")
+    check("an asynchronous admin send rejection returns false", asyncImmediateResult === false)
+    check("the rejected immediate alert is persisted for a later summary", pendingNotificationTotal() === beforeAsyncImmediate + 1)
+    state.adminClient = { getChatById: async () => ({ sendMessage: async (t) => { notices.push(t); return {} } }) }
+    await notify.flushPending()
+    check("a later successful flush delivers and deletes the rejected alert",
+        notices.some(n => n.includes("TESTH async immediate failure")) && pendingNotificationTotal() === beforeAsyncImmediate)
+
+    state.adminClient = null
+    const beforeOfflineAlert = pendingNotificationTotal()
+    const noClientResult = await notify.notifyAdmin("TESTH offline admin alert")
+    check("no client is never reported as delivered", noClientResult === false)
+    check("a no-client alert is stored on disk, not silently dropped", pendingNotificationTotal() === beforeOfflineAlert + 1)
+    delete require.cache[require.resolve("../src/notify")]
+    const reloadedNotify = require("../src/notify")
+    check("pending alerts survive a notification-module reload",
+        typeof reloadedNotify.pendingNotificationCount === "function" && reloadedNotify.pendingNotificationCount() === beforeOfflineAlert + 1)
+    state.adminClient = { getChatById: async () => ({ sendMessage: async (t) => { notices.push(t); return {} } }) }
+    await reloadedNotify.flushPending()
+    check("the offline alert is summarized after reconnect and removed from storage",
+        notices.some(n => n.includes("TESTH offline admin alert")) && reloadedNotify.pendingNotificationCount() === beforeOfflineAlert)
+
+    let releaseInFlightSend
+    state.adminClient = {
+        getChatById: async () => ({
+            sendMessage: () => new Promise(resolve => { releaseInFlightSend = () => resolve({}) })
+        })
+    }
+    const beforeInFlightAlert = reloadedNotify.pendingNotificationCount()
+    const inFlightAlert = reloadedNotify.notifyAdmin("TESTH durable in-flight alert")
+    const inFlightFlush = await reloadedNotify.flushPending({ waitForSends: true, timeoutMs: 10 })
+    check("an in-flight alert stays durable without a duplicate summary",
+        inFlightFlush.activeSends === 1 && inFlightFlush.pending === beforeInFlightAlert + 1 &&
+        !notices.some(n => n.includes("📬 Safety alerts") && n.includes("TESTH durable in-flight alert")))
+    releaseInFlightSend()
+    check("a completed in-flight send is deleted from durable storage",
+        await inFlightAlert === true && reloadedNotify.pendingNotificationCount() === beforeInFlightAlert)
+
+    state.adminClient = { getChatById: async () => ({ sendMessage: async () => { throw new Error("async batch rejection") } }) }
+    const beforeAsyncBatch = pendingNotificationTotal()
+    notify.notifyAdminBatched("Async batch TESTH", "async batch line that fails first")
+    await notify.flushPending()
+    check("an asynchronously rejected batch remains pending", pendingNotificationTotal() === beforeAsyncBatch + 1)
+    state.adminClient = { getChatById: async () => ({ sendMessage: async (t) => { notices.push(t); return {} } }) }
+    await notify.flushPending()
+    check("the retained batch is delivered and deleted on its next successful flush",
+        notices.some(n => n.includes("Async batch TESTH")) && pendingNotificationTotal() === beforeAsyncBatch)
+
+    const beforeBulkAlerts = pendingNotificationTotal()
+    const bulkNoticesBefore = notices.length
+    for (let i = 0; i < 55; i++) notify.notifyAdminBatched("Bounded queue TESTH", `bounded alert ${i}`)
+    await notify.flushPending()
+    check("a 50-row flush leaves only the 5 unread rows pending", pendingNotificationTotal() === beforeBulkAlerts + 5)
+    await notify.flushPending()
+    check("the second bounded flush delivers the remainder and clears storage",
+        pendingNotificationTotal() === beforeBulkAlerts && notices.length >= bulkNoticesBefore + 2)
 
     /* ═══════════ #12: link-check notification routing ═══════════ */
     console.log("\n── #12: link-check notification routing ──")
@@ -330,11 +396,59 @@ async function main() {
     const report = sendGuard.shutdownReport()
     check("shutdown reports queued-but-unsent replies", report !== null && report.includes("1 queued bot replies"))
 
+    /* ═══════════ P1 F-17: real send failure → report → one retry → report ═══ */
+    console.log("\n── real-send failure reporting and bounded retry ──")
+    sendGuard._resetForTests()
+    sendGuard.init({ gapMinMs: 1, gapMaxMs: 2, hourlyCap: 100, sendFailureRetryMs: 5 })
+    const sendFailureEvents = []
+    sendGuard.initDropLogger(evt => sendFailureEvents.push(evt))
+    let failedAttempts = 0
+    sendGuard.guardCustomerReply(TEST_USER, "TESTH final send failure", async () => {
+        failedAttempts++
+        throw new Error("synthetic send failure")
+    })
+    await sleep(80)
+    check("a final send failure is attempted exactly twice", failedAttempts === 2)
+    check("first failure and final failure are both reported",
+        sendFailureEvents.length === 2 && sendFailureEvents[0].reason === "send_retry" && sendFailureEvents[1].reason === "send_failed")
+    check("a final failed reply does not consume an hourly slot or stay queued",
+        sendGuard.pendingCount() === 0 && sendGuard.sentCount() === 0)
+
+    let retryAttempts = 0
+    let recoveredSends = 0
+    sendGuard.guardCustomerReply(TEST_USER, "TESTH retry success", async () => {
+        retryAttempts++
+        if (retryAttempts === 1) throw new Error("synthetic transient failure")
+        recoveredSends++
+    })
+    await sleep(80)
+    check("a transient first failure succeeds on the second attempt", retryAttempts === 2 && recoveredSends === 1)
+    check("a recovered retry counts one real send and no final drop",
+        sendGuard.sentCount() === 1 && sendFailureEvents.filter(evt => evt.reason === "send_failed").length === 1)
+
+    // Re-require the handler to restore its real drop logger after the suite's
+    // capture override, then prove final failures reach the digest correctly.
+    delete require.cache[require.resolve("../src/handler")]
+    require("../src/handler")
+    sendGuard._resetForTests()
+    const sendFailedBefore = state.settings.digestState.totals.sendFailed || 0
+    sendGuard.guardCustomerReply(TEST_USER, "TESTH digest final send failure", async () => { throw new Error("synthetic digest send failure") })
+    await sleep(80)
+    check("the real handler counts one final send failure", (state.settings.digestState.totals.sendFailed || 0) === sendFailedBefore + 1)
+    check("the digest reports send failures separately from rate drops", digest.buildDigestText().includes("send failures"))
+
     /* ═══════════ cleanup: leave the project pristine ═══════════ */
     console.log("\n── cleanup ──")
     state.llmAvailable = false
     await sleep(300)   // let fire-and-forget appends land before snapshot restore
     sendGuard._resetForTests()
+    try {
+        convoDB.prepare("DELETE FROM notification_queue").run()
+        if (snapNotifications) {
+            const insert = convoDB.prepare("INSERT INTO notification_queue(id, category, text, ts) VALUES(?, ?, ?, ?)")
+            for (const row of snapNotifications) insert.run(row.id, row.category, row.text, row.ts)
+        }
+    } catch { }
     try { reviewDB.prepare("DELETE FROM pending WHERE question LIKE '%testh%' OR answer LIKE '%testh%'").run() } catch { }
     try { knowledgeDB.prepare("DELETE FROM knowledge WHERE message LIKE '%testh%'").run() } catch { }
     try { convoDB.prepare("DELETE FROM conversations WHERE user = ?").run(TEST_USER) } catch { }

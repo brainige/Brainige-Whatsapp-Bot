@@ -28,7 +28,8 @@ let deps = null
 let inFlight = false
 let awaitingReady = false
 let pendingDisconnect = false
-let expectDestroyDisconnect = false
+let expectedDisconnectClient = null
+let lastDestroyedClient = null
 let watchdogTimer = null
 
 function init(d) { deps = d }
@@ -36,7 +37,8 @@ function init(d) { deps = d }
 async function destroyWithTimeout(client) {
     if (!client || typeof client.destroy !== "function") return
     const timeoutMs = (deps && deps.DESTROY_TIMEOUT_MS) || DESTROY_TIMEOUT_MS
-    expectDestroyDisconnect = true
+    expectedDisconnectClient = client
+    lastDestroyedClient = client
     try {
         await Promise.race([
             client.destroy(),
@@ -71,28 +73,36 @@ async function attemptReconnect(reason) {
         await deps.rebuildIfChanged()
         console.log("🚀 Creating a FRESH WhatsApp client (never reuse a destroyed one)...")
         const fresh = deps.createAndBindClient()
-        awaitingReady = true
+        // Arm BEFORE initialize: a hung promise must never leave the watchdog
+        // unarmed. inFlight stays held until ready or the watchdog fires.
+        armReadyWatchdog(true)
         await fresh.initialize()
-        armReadyWatchdog()
-        // inFlight stays held until 'ready' (onReady) or the watchdog fires.
     } catch (e) {
         deps.logError("reconnect.attempt", `reconnect attempt failed: ${e.message}`, e)
         awaitingReady = false
         inFlight = false
+        disarmReadyWatchdog()
         attemptReconnect("previous attempt errored")
     }
 }
 
-function armReadyWatchdog() {
+function armReadyWatchdog(isReconnect = true) {
     disarmReadyWatchdog()
+    awaitingReady = true
     const ms = (deps && deps.READY_WATCHDOG_MS) || READY_WATCHDOG_MS
     watchdogTimer = setTimeout(() => {
-        if (awaitingReady) {
+        if (!awaitingReady) return
+        awaitingReady = false
+        inFlight = false
+        if (isReconnect) {
             console.warn(`⚠️  No 'ready' event within ${ms / 1000}s of the reconnect — treating as a failed attempt.`)
-            awaitingReady = false
-            inFlight = false
             attemptReconnect("ready-watchdog timeout")
+            return
         }
+        const reason = `startup ready-watchdog timeout after ${ms}ms`
+        deps.logError("reconnect.startupWatchdog", reason, new Error(reason))
+        try { deps.notifyAdmin(`❌ ${reason}. The bot will exit instead of opening repeated browsers.`) } catch { }
+        deps.onFatal(reason)
     }, ms)
 }
 
@@ -108,12 +118,21 @@ function onReady() {
     inFlight = false
     awaitingReady = false
     pendingDisconnect = false
+    expectedDisconnectClient = null   // clear a stale expected marker on every fresh ready
     disarmReadyWatchdog()
     st.reconnectAttempts = 0
 }
 
-function onDisconnected(reason) {
-    if (expectDestroyDisconnect) { expectDestroyDisconnect = false; return }   // our own destroy() fired it
+function onDisconnected(reason, client) {
+    // Identity beats timing: a late disconnect from the destroyed client is
+    // expected even after fresh ready; a different client's disconnect is real.
+    if (client && client === lastDestroyedClient) {
+        if (expectedDisconnectClient === client) expectedDisconnectClient = null
+        return
+    }
+    // Backward-compatible no-identity call: consume only the old marker.
+    if (!client && expectedDisconnectClient) { expectedDisconnectClient = null; return }
+    expectedDisconnectClient = null
     if (inFlight) {
         pendingDisconnect = true
         console.log(`🔌 Disconnect seen during a reconnect (${reason}) — noted; 'ready' will clear it.`)
@@ -137,9 +156,11 @@ function giveUp(reason) {
     inFlight = false
     awaitingReady = false
     pendingDisconnect = false
+    expectedDisconnectClient = null
+    lastDestroyedClient = null
     disarmReadyWatchdog()
     if (deps) deps.state.clientActive = false
     console.error(`🛑 Reconnect chain stopped (${reason}).`)
 }
 
-module.exports = { init, attemptReconnect, onReady, onDisconnected, qrWaiting, giveUp }
+module.exports = { init, attemptReconnect, armReadyWatchdog, disarmReadyWatchdog, onReady, onDisconnected, qrWaiting, giveUp }

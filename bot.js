@@ -117,12 +117,11 @@ function createAndBindClient() {
     client.on("qr", qr => {
         console.log("\n📱 Scan QR code to connect:\n")
         qrcode.generate(qr, { small: true })
+        // Any QR means a human is being asked to scan. Pause the watchdog on
+        // first startup too; ready/auth_failure/giveUp own the next state.
+        reconnect.qrWaiting()
         if (state.hasEverReady) {
-            // A QR during a RECONNECT means the session was revoked — a human
-            // must scan. Stop the auto-retry ladder (the process stays alive so
-            // the terminal QR can still be scanned).
             notifyAdmin("📱 QR scan needed to reconnect — scan the QR in the bot terminal, or restart the bot.")
-            reconnect.qrWaiting()
         }
     })
 
@@ -143,6 +142,13 @@ function createAndBindClient() {
         } catch (e) {
             console.log("⚠️  Self-chat resolution failed — admin JID fallback active:", e.message)
         }
+
+        // A ready client can now deliver durable pre-ready/offline alerts.
+        // Await the flush so old alerts cannot be mistaken for delivered work.
+        try {
+            const flushed = await flushPendingNotices()
+            if (flushed.pending > 0) logAdminActivity(`[NOTIFY-READY] ${flushed.pending} alert(s) remain pending after the ready flush`)
+        } catch (e) { logError("client.ready", "pending-notification flush failed", e, { quiet: true }) }
 
         if (db.reviewQueueCount() > 0) {
             notifyAdmin(`📋 ${db.reviewQueueCount()} entr${db.reviewQueueCount() === 1 ? "y" : "ies"} waiting for review — use !review`)
@@ -177,7 +183,7 @@ function createAndBindClient() {
             notifyAdmin("❌ Bot disconnected during startup — it will exit. Restart it in the terminal.")
             process.exit(1)
         }
-        reconnect.onDisconnected(String(reason))
+        reconnect.onDisconnected(String(reason), client)
     })
 
     client.on("message_create", onMessage)
@@ -232,8 +238,23 @@ async function shutdown(signal) {
     try { saveJSON(PATHS.MEMORY, state.persistentMemory) } catch (e) { logError("shutdown", "chat_memory flush failed", e, { quiet: true }) }
     state.memoryDirty = false
     try { flushProcessedIdsSync() } catch (e) { logError("shutdown", "processed-IDs flush failed", e, { quiet: true }) }
-    // Deliver any pending batched notifications before the client dies
-    try { flushPendingNotices() } catch (e) { logError("shutdown", "notification batch flush failed", e, { quiet: true }) }
+    // Await pending notifications and active sends, but never let a hung
+    // WhatsApp promise hold shutdown open indefinitely.
+    let noticeTimer = null
+    try {
+        const noticeStatus = await Promise.race([
+            flushPendingNotices({ waitForSends: true, timeoutMs: 8000 }),
+            new Promise(resolve => { noticeTimer = setTimeout(() => resolve({ timedOut: true }), 8500) })
+        ])
+        const remaining = Number.isFinite(noticeStatus.pending) ? noticeStatus.pending : "unknown"
+        const active = Number.isFinite(noticeStatus.activeSends) ? noticeStatus.activeSends : "unknown"
+        if (noticeStatus.timedOut || remaining !== 0 || active !== 0) {
+            const warning = `${noticeStatus.timedOut ? "notification flush timed out; " : ""}pending alerts=${remaining}, active sends=${active}`
+            logAdminActivity(`[NOTIFY-SHUTDOWN] ${warning}`)
+            console.log(`⚠️  ${warning}. Undelivered alerts remain in SQLite for the next startup.`)
+        }
+    } catch (e) { logError("shutdown", "notification batch flush failed", e, { quiet: true }) }
+    finally { if (noticeTimer) clearTimeout(noticeTimer) }
     // The embedding cache flush is debounced — write it before exit
     try { require("./src/embedCache").flushEmbedCache() } catch (e) { logError("shutdown", "embedding-cache flush failed", e, { quiet: true }) }
     const unsentReplies = sendGuard.shutdownReport()
@@ -292,11 +313,14 @@ async function main() {
     }, 3000)
     await buildKnowledgeDB()
     await pingLLMStudio()
-    dashboard.start()   // comes up beside the QR-scan wait; never the only path to anything
-    createAndBindClient().initialize()
+    await dashboard.start()   // lifecycle result is observed; the bot still starts without a dashboard
+    const initialClient = createAndBindClient()
+    reconnect.armReadyWatchdog(false)   // first-startup hang = loud fatal, never repeated browsers
+    await initialClient.initialize()
 }
 
 main().catch(err => {
+    reconnect.giveUp("startup_failed")
     // S7 fix: err.MESSAGE only — a raw axios error object carries its request
     // config (headers, incl. the VirusTotal x-apikey) and must never be dumped.
     console.error("❌ Fatal startup error:", err && err.message ? err.message : String(err))
