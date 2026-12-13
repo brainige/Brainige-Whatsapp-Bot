@@ -18,17 +18,20 @@ function rebuildPauseNames(names) {
         .map(s => String(s).trim().toLowerCase()).filter(Boolean)
     if (list.length === 0) { pauseNameStartRe = null; pauseNameAnyRe = null; return }
     const alts = list.map(escapeRe).join("|")
-    pauseNameStartRe = new RegExp(`^(${alts})\\b`, "i")
-    pauseNameAnyRe = new RegExp(`\\b(${alts})\\b`, "i")
+    // Unicode-aware boundaries: letters, combining marks, numbers and underscore
+    // belong to a word in every supported script, not only ASCII.
+    pauseNameStartRe = new RegExp(`^(${alts})(?![\\p{L}\\p{M}\\p{N}_])`, "iu")
+    pauseNameAnyRe = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])(${alts})(?![\\p{L}\\p{M}\\p{N}_])`, "iu")
 }
 function setPauseNamesForTests(names) { rebuildPauseNames(names) }
 rebuildPauseNames()
 
 function getPauseDuration(jid) {
-    if (jid && state.settings.customPauseDurations && state.settings.customPauseDurations[jid]) {
-        return Number(state.settings.customPauseDurations[jid]) * 1000
-    }
-    return 60000
+    const overrides = state.settings.customPauseDurations
+    if (!jid || !overrides || !Object.prototype.hasOwnProperty.call(overrides, jid)) return 60000
+    const seconds = overrides[jid]
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return 60000
+    return seconds * 1000
 }
 
 /* Pause fires only when the message is genuinely ADDRESSED to the
@@ -53,6 +56,7 @@ function checkAndTriggerPause(jid, msg) {
     const shortWithName = words.length <= 4 && pauseNameAnyRe.test(text)
     if (!startsWithName && !shortWithName) return false
     const dur = getPauseDuration(jid)
+    if (dur === 0) return false                             // zero disables this chat's name-triggered pause
     state.pauseMap.set(jid, Date.now() + dur)
     console.log(`⏸  Replies paused for ${getNumber(jid)} (${Math.round(dur / 1000)}s) — logging & learning continue`)
     return true

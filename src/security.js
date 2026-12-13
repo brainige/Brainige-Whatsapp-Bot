@@ -67,9 +67,10 @@ function vtAcquire() {
      2. known URL-shortener hosts, scheme-less (bit.ly, t.co, ...)
      3. bare domains ending in a known site TLD (com, xyz, in, io, ...)
    Trailing punctuation (., ! ? ) ] } ' ") is stripped, scheme-less matches
-   get an https:// prefix so new URL() can parse them, duplicates collapse by
-   host+path (www.b.com ≡ b.com), and e-mail addresses are masked first so
-   they are never treated as links. */
+   get an https:// prefix so new URL() can parse them. Explicit URLs are
+   captured before e-mail masking so userinfo cannot erase the real host.
+   Dedupe preserves scheme/port/path/query/fragment; only www host aliases
+   collapse (www.b.com ≡ b.com). Plain e-mail addresses are never links. */
 
 const URL_SHORTENERS = [
     "bit.ly", "t.co", "tinyurl.com", "cutt.ly", "is.gd", "rb.gy", "ow.ly",
@@ -98,7 +99,16 @@ function normalizeURL(raw) {
     s = s.replace(/[.,!?)\]}'"]+$/g, "")   // trailing punctuation is never part of the URL
     if (!s) return null
     if (!/^https?:\/\//i.test(s)) s = "https://" + s
-    try { new URL(s).hostname } catch { return null }   // unparseable → not a URL
+    try {
+        const u = new URL(s)
+        if (u.username || u.password) {
+            // Scan the real destination without sending URL credentials to VT
+            // or storing them in links.jsonl.
+            u.username = ""
+            u.password = ""
+            return u.href
+        }
+    } catch { return null }   // unparseable → not a URL
     return s
 }
 
@@ -112,7 +122,8 @@ function urlDedupeKey(normalized) {
         const u = new URL(normalized)
         let host = u.hostname.toLowerCase()
         if (host.startsWith("www.")) host = host.slice(4)
-        return host + u.pathname + u.search
+        const port = u.port ? `:${u.port}` : ""
+        return `${u.protocol}//${host}${port}${u.pathname}${u.search}${u.hash}`
     } catch { return normalized }
 }
 
@@ -132,8 +143,9 @@ function extractURLs(text) {
         seen.add(key)
         found.push(n)
     }
+    // Capture full URLs before e-mail masking so userinfo cannot erase the host.
+    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"']+/gi, m => { add(m); return " " })
     masked = masked.replace(EMAIL_RE, " ")   // e-mail ≠ link
-    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, m => { add(m); return " " })
     masked = masked.replace(SHORTENER_RE, m => { add(m); return " " })
     masked = masked.replace(BARE_DOMAIN_RE, m => { add(m); return " " })
     return found
@@ -145,8 +157,8 @@ function stripURLs(text) {
     if (!text) return ""
     let out = String(text)
     if (out.length > URL_SCAN_MAX_CHARS) out = out.slice(0, URL_SCAN_MAX_CHARS)   // S2 fix: same budget
+    out = out.replace(/(?:https?:\/\/|www\.)[^\s<>"']+/gi, " ")
     out = out.replace(EMAIL_RE, " ")
-    out = out.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, " ")
     out = out.replace(SHORTENER_RE, " ")
     out = out.replace(BARE_DOMAIN_RE, " ")
     return out
