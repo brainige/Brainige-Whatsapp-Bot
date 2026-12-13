@@ -4,9 +4,14 @@ import DemoConfirmDialog from '../components/DemoConfirmDialog.jsx'
 import ReviewEntry from '../components/ReviewEntry.jsx'
 import { useDashboard } from '../components/DashboardContext.jsx'
 import { filterReviewEntries, getReviewFlags, setVisibleSelection, toggleSelection } from '../data/demoLogic.mjs'
-import { capReviewSelection, classifyReviewResults, formatReviewResults, isPartialCommitError } from '../data/liveLogic.mjs'
+import { capReviewSelection, classifyReviewResults, formatReviewRemaining, formatReviewResults, isPartialCommitError } from '../data/liveLogic.mjs'
 
 const REVIEW_PAGE_SIZE = 100
+
+function mergeReviewRows(current, incoming) {
+  const byId = new Map([...current, ...incoming].map((row) => [row.id, row]))
+  return [...byId.values()].sort((left, right) => left.id - right.id)
+}
 
 function SelectVisibleControl({ visibleEntries, selectedIds, disabled, onChange }) {
   const ref = useRef(null)
@@ -20,6 +25,8 @@ function SelectVisibleControl({ visibleEntries, selectedIds, disabled, onChange 
 export default function ReviewPage() {
   const { api, subscribe } = useDashboard()
   const [rows, setRows] = useState([])
+  const rowsRef = useRef([])
+  const deletedReviewIdsRef = useRef(new Set())
   const [totalCount, setTotalCount] = useState(0)
   const [nextCursor, setNextCursor] = useState(null)
   const [hasMore, setHasMore] = useState(false)
@@ -36,33 +43,66 @@ export default function ReviewPage() {
   const [lastResult, setLastResult] = useState('')
   const [lastResultError, setLastResultError] = useState(false)
   const inFlightRef = useRef(false)
-  const dirtyRef = useRef(false)
+  const activeLoadRef = useRef(null)
+  const pendingLoadsRef = useRef([])
   const loadQueueRef = useRef(null)
 
+  rowsRef.current = rows
   const visibleRows = useMemo(() => filterReviewEntries(rows, { query, flag }), [rows, query, flag])
   const attentionCount = rows.filter((entry) => getReviewFlags(entry).length > 0).length
   const unloadedSelectionCount = selectedIds.filter((id) => !rows.some((row) => row.id === id)).length
 
-  const loadQueue = useCallback(async (initial = false, append = false) => {
+  const loadQueue = useCallback(async (initial = false, append = false, requestedCursor = null, options = {}) => {
+    const forceReplace = options.forceReplace === true
     if (inFlightRef.current) {
-      dirtyRef.current = true
-      return
+      let resolveQueued
+      const completion = new Promise((resolve) => { resolveQueued = resolve })
+      const preserveLoaded = !initial && !append && !forceReplace && (
+        activeLoadRef.current?.append || pendingLoadsRef.current.some((queued) => queued.append)
+      )
+      const request = { initial, append, cursor: append ? (requestedCursor ?? nextCursor) : null, preserveLoaded, forceReplace, waiters: [resolveQueued] }
+      if (append) {
+        const duplicate = pendingLoadsRef.current.find((queued) => queued.append && queued.cursor === request.cursor)
+        if (duplicate) duplicate.waiters.push(resolveQueued)
+        else pendingLoadsRef.current.push(request)
+      } else {
+        const refreshIndex = pendingLoadsRef.current.findLastIndex((queued) => !queued.append)
+        const appendAfterRefresh = refreshIndex >= 0 && pendingLoadsRef.current.slice(refreshIndex + 1).some((queued) => queued.append)
+        if (refreshIndex >= 0 && !appendAfterRefresh) {
+          const previous = pendingLoadsRef.current[refreshIndex]
+          pendingLoadsRef.current[refreshIndex] = {
+            ...previous,
+            initial: previous.initial || initial,
+            preserveLoaded: previous.preserveLoaded && preserveLoaded,
+            forceReplace: previous.forceReplace || forceReplace,
+            waiters: [...previous.waiters, resolveQueued],
+          }
+        } else pendingLoadsRef.current.push(request)
+      }
+      return completion
     }
+    const preserveLoaded = !initial && !append && !forceReplace && options.preserveLoaded === true
     inFlightRef.current = true
+    activeLoadRef.current = { append, waiters: Array.isArray(options.waiters) ? options.waiters : [] }
     if (append) setLoadingMore(true)
     if (initial) setLoading(true)
     try {
-      const payload = await api.review({ cursor: append ? nextCursor : undefined, limit: REVIEW_PAGE_SIZE })
+      const payload = await api.review({ cursor: append ? (requestedCursor ?? nextCursor) : undefined, limit: REVIEW_PAGE_SIZE })
       const incoming = Array.isArray(payload.pending) ? payload.pending : []
-      if (append) {
-        setRows((current) => {
-          const byId = new Map([...current, ...incoming].map((row) => [row.id, row]))
-          return [...byId.values()].sort((left, right) => left.id - right.id)
-        })
-      } else setRows(incoming)
-      setTotalCount(Number(payload.count ?? incoming.length))
-      setNextCursor(payload.next_cursor ?? incoming.at(-1)?.id ?? null)
-      setHasMore(Boolean(payload.has_more))
+      const merging = append || preserveLoaded
+      const mergedRows = merging ? mergeReviewRows(rowsRef.current, incoming) : incoming
+      const deletedIds = deletedReviewIdsRef.current
+      const hasLoadedDeletions = merging && mergedRows.some((row) => deletedIds.has(row.id))
+      const nextRows = hasLoadedDeletions ? mergedRows.filter((row) => !deletedIds.has(row.id)) : mergedRows
+      deletedReviewIdsRef.current = new Set()
+      rowsRef.current = nextRows
+      setRows(nextRows)
+      const nextTotalCount = Number(payload.count ?? incoming.length)
+      setTotalCount(nextTotalCount)
+      // A deleted earlier page shifts every later cursor. Restart at page two
+      // so the remaining tail cannot be skipped; merges remove duplicates.
+      if (!preserveLoaded || hasLoadedDeletions) setNextCursor(payload.next_cursor ?? incoming.at(-1)?.id ?? null)
+      setHasMore(preserveLoaded ? nextTotalCount > nextRows.length : Boolean(payload.has_more))
       setExpandedIds((current) => current.length || !incoming.length ? current : [incoming[0].id])
       setError('')
     } catch (requestError) {
@@ -71,17 +111,30 @@ export default function ReviewPage() {
       setLoading(false)
       setLoadingMore(false)
       inFlightRef.current = false
-      if (dirtyRef.current) {
-        dirtyRef.current = false
-        window.queueMicrotask(() => { void loadQueue(false) })
-      }
+      const waiters = activeLoadRef.current?.waiters || []
+      activeLoadRef.current = null
+      for (const resolve of waiters) resolve()
+      const queued = pendingLoadsRef.current.shift()
+      if (queued) window.queueMicrotask(() => {
+        void loadQueue(queued.initial, queued.append, queued.cursor, {
+          preserveLoaded: queued.preserveLoaded,
+          forceReplace: queued.forceReplace,
+          waiters: queued.waiters,
+        })
+      })
     }
   }, [api, nextCursor])
 
   loadQueueRef.current = loadQueue
   useEffect(() => {
     void loadQueueRef.current(true)
-    return subscribe((type) => { if (type === 'review' || type === 'resync') void loadQueueRef.current(false) })
+    return subscribe((type, data) => {
+      if (type === 'review' && data?.action === 'deleted') {
+        const id = Number(data.id)
+        if (Number.isSafeInteger(id) && id > 0) deletedReviewIdsRef.current.add(id)
+      }
+      if (type === 'review' || type === 'resync') void loadQueueRef.current(false)
+    })
   }, [subscribe])
 
   const updateSelection = (candidate) => {
@@ -133,16 +186,18 @@ export default function ReviewPage() {
           setLastResultError(true)
         } else {
           setSelectedIds((current) => current.filter((id) => id !== ids[0]))
+          const remaining = formatReviewRemaining(payload)
           setLastResult(action === 'reject'
-            ? `#${payload.rejected_id ?? ids[0]} rejected · ${Number(payload.remaining || 0)} remaining`
-            : `#${ids[0]} approved · ${Number(payload.remaining || 0)} remaining`)
+            ? `#${payload.rejected_id ?? ids[0]} rejected · ${remaining}`
+            : `#${ids[0]} approved · ${remaining}`)
+          setLastResultError(Boolean(payload.remaining_error))
         }
       } else {
         const classified = classifyReviewResults(payload)
         blockPartialCommits(classified.partial)
         setSelectedIds((current) => current.filter((id) => !classified.successful.includes(id) && !classified.partial.includes(id)))
         setLastResult(formatReviewResults(payload, action))
-        setLastResultError(classified.partial.length > 0)
+        setLastResultError(classified.partial.length > 0 || Boolean(payload.remaining_error))
       }
     } catch (requestError) {
       if (single && action === 'approve' && isPartialCommitError(requestError)) {
@@ -153,7 +208,7 @@ export default function ReviewPage() {
       }
       setLastResultError(true)
     } finally {
-      await loadQueue(false)
+      await loadQueue(false, false, null, { forceReplace: true })
       setBusy(false)
     }
   }

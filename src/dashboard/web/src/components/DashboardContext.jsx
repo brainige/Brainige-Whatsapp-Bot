@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { clearSessionToken, isAuthContextCurrent, readSessionToken, storeSessionToken } from '../lib/auth.mjs'
 import { createDashboardApi } from '../lib/api.mjs'
 import { connectDashboardEvents } from '../lib/events.mjs'
+import { observeHealth } from '../data/liveLogic.mjs'
 
 const DashboardContext = createContext(null)
 
@@ -57,7 +58,7 @@ export function DashboardProvider({ children }) {
     try {
       const result = await api.health()
       if (!isAuthContextCurrent(captured, getAuthContext())) return
-      setHealth(result)
+      setHealth(observeHealth(result, performance.now()))
       setAuthState('ready')
     } catch (error) {
       if (!isAuthContextCurrent(captured, getAuthContext()) || error?.status === 401) return
@@ -86,7 +87,7 @@ export function DashboardProvider({ children }) {
       if (generation !== authGenerationRef.current) return false
       storeSessionToken(window.sessionStorage, nextToken)
       tokenRef.current = nextToken
-      setHealth(result)
+      setHealth(observeHealth(result, performance.now()))
       setToken(nextToken)
       setAuthState('ready')
       return true

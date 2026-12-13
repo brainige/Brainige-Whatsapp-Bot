@@ -40,7 +40,8 @@ import { existsSync, readdirSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import puppeteer from 'puppeteer'
+import puppeteer from 'puppeteer-core'
+import { isAllowedRequestUrl } from './helpers/requestOrigin.mjs'
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const distDir = path.join(projectRoot, 'src', 'dashboard', 'dist')
@@ -185,11 +186,8 @@ function newestVersionDir(directory) {
 }
 
 function resolveChromeExecutable() {
+  if (process.env.PUPPETEER_EXECUTABLE_PATH) return process.env.PUPPETEER_EXECUTABLE_PATH
   const candidates = []
-  if (process.env.PUPPETEER_EXECUTABLE_PATH) candidates.push(process.env.PUPPETEER_EXECUTABLE_PATH)
-  try {
-    candidates.push(puppeteer.executablePath())
-  } catch { /* cache not configured; fall through to the explicit search */ }
   const cacheDir = process.env.PUPPETEER_CACHE_DIR
   if (cacheDir && existsSync(cacheDir)) {
     for (const family of ['chrome', 'chrome-headless-shell']) {
@@ -222,6 +220,7 @@ const tests = []
 const scenarios = []
 const pageErrors = []
 const consoleErrors = []
+const externalRequests = []
 
 function test(name, run) {
   tests.push({ name, run })
@@ -643,10 +642,11 @@ async function main() {
           request.respond({ status: 204, contentType: 'image/x-icon', body: '' })
           return
         }
-        if (url.startsWith(origin) || url.startsWith('about:') || url.startsWith('data:')) {
+        if (isAllowedRequestUrl(url, origin)) {
           request.continue()
           return
         }
+        externalRequests.push(url)
         request.abort()
       })
       await page.evaluateOnNewDocument(installInstrumentation)
@@ -1514,10 +1514,11 @@ async function main() {
     })
 
     /* ---- page health across every scenario ---- */
-    test('Z no page errors or console errors were emitted', async () => {
+    test('Z no page errors, console errors or external requests were emitted', async () => {
       const noise = consoleErrors.filter((text) => !/favicon/i.test(text))
       assert.equal(pageErrors.length, 0, `page errors: ${pageErrors.join(' | ')}`)
       assert.equal(noise.length, 0, `console errors: ${noise.join(' | ')}`)
+      assert.deepEqual(externalRequests, [], `external browser requests: ${externalRequests.join(' | ')}`)
     })
 
     await runChecks()

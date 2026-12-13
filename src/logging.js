@@ -3,6 +3,7 @@
 
 const fs = require("fs-extra")
 const path = require("path")
+const crypto = require("crypto")
 
 const { PATHS } = require("./config")
 const { getNumber } = require("./util")
@@ -59,7 +60,7 @@ function writeToLog(jid, direction, msg, mediaNote, folderName, replyTo) {
     let sourceOffset = null
     try { sourceOffset = appendLine(file, line) } catch (e) { logError("logging.writeToLog", "chat log append failed", e) }
     if (sourceOffset !== null) publish("chat", {
-        id: require("crypto").randomUUID(), jid, direction,
+        id: crypto.randomUUID(), jid, direction,
         msg: String(msg == null ? "" : msg), mediaNote: mediaNote || null,
         replyTo: replyTo || null, ts: new Date().toISOString(),
         fileName: path.basename(file), sourceOffset, line

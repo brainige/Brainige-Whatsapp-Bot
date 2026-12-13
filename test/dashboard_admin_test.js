@@ -4,6 +4,7 @@ const assert = require("assert/strict")
 const fs = require("fs")
 const os = require("os")
 const path = require("path")
+const freePort = require("./helpers/freePort")
 const projectRoot = process.cwd()
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "brainige-dashboard-admin-"))
 let db
@@ -197,6 +198,100 @@ async function main() {
             const cleared = await admin.executeDashboardCommand("!misses clear")
             assert.equal(cleared.reply.includes("Miss log cleared"), true)
             assert.equal(fs.existsSync(MISSES_LOG), false)
+        })
+        await testAsync("F-15 review write failures are typed and visible", async () => {
+            assert.equal(typeof db.reviewAddResult, "function")
+            const errorsBefore = fs.existsSync(config.PATHS.LOG_ERRORS) ? fs.readFileSync(config.PATHS.LOG_ERRORS, "utf8") : ""
+            db.reviewDB.exec("ALTER TABLE pending RENAME TO pending_before_f15")
+            db.reviewDB.exec(`CREATE TABLE pending(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                question TEXT CHECK(question NOT LIKE 'F15_FAIL%'),
+                answer TEXT,
+                context TEXT,
+                timestamp INTEGER
+            )`)
+            try {
+                const result = db.reviewAddResult("F15_FAIL direct", "synthetic answer", "test")
+                assert.equal(result.ok, false)
+                assert.equal(result.code, "review_store_unavailable")
+                const notices = []
+                const knowledge = require(path.join(projectRoot, "src/knowledge"))
+                knowledge.init({ notifyAdmin: () => { }, notifyAdminBatched: (category, text) => notices.push(text) })
+                const queued = await knowledge.queueForReview("F15_FAIL queued question", "F15 meaningful answer", "test")
+                assert.equal(queued, false)
+                assert.equal(notices.some(text => text.includes("not queued")), true)
+                const errors = fs.readFileSync(config.PATHS.LOG_ERRORS, "utf8").slice(errorsBefore.length)
+                assert.equal(errors.includes("db.reviewAdd"), true)
+            } finally {
+                db.reviewDB.exec("DROP TABLE pending")
+                db.reviewDB.exec("ALTER TABLE pending_before_f15 RENAME TO pending")
+            }
+        })
+        await testAsync("F-15 a closed review store never looks like an empty queue", async () => {
+            db.reviewDB.close()
+            const results = [
+                db.reviewQueueCountResult(), db.reviewNextResult(),
+                db.reviewAddResult("closed store", "answer", "test"), db.reviewDeleteResult(1)
+            ]
+            for (const result of results) {
+                assert.equal(result.ok, false)
+                assert.equal(result.code, "review_store_unavailable")
+            }
+            admin.init({
+                knowledgeDB: db.knowledgeDB, convoDB: db.convoDB, reviewDB: db.reviewDB,
+                reviewNext: db.reviewNext, reviewQueueCount: db.reviewQueueCount, reviewDelete: db.reviewDelete,
+                reviewNextResult: db.reviewNextResult, reviewQueueCountResult: db.reviewQueueCountResult,
+                reviewDeleteResult: db.reviewDeleteResult,
+                learn: async () => true, commitKnowledge: async () => true,
+                buildDigestText: () => "Synthetic digest", saveKnowledgeJSON: () => { },
+                refreshKnowledgeCache: () => { }, refreshKnowledgeCacheEmbeddings: () => { },
+                isGarbage: () => false, isFiller: () => false, hasMinimumMeaningfulContent: () => true
+            })
+            const replies = []
+            const message = { fromMe: true, from: "owner@c.us", to: "owner@c.us", reply: async text => { replies.push(text) } }
+            await admin.handleCommand(message, "owner@c.us", "!review")
+            assert.equal(replies.at(-1).includes("unavailable"), true)
+            assert.equal(replies.at(-1).includes("empty"), false)
+            const stats = admin.collectStats()
+            assert.equal(stats.pending_review, null)
+            assert.equal(stats.review_store_available, false)
+            const errors = fs.readFileSync(config.PATHS.LOG_ERRORS, "utf8")
+            for (const operation of ["db.reviewQueueCount", "db.reviewNext", "db.reviewAdd", "db.reviewDelete"]) {
+                assert.equal(errors.includes(operation), true)
+            }
+        })
+        await testAsync("F-15 dashboard responses expose an unavailable remaining count", async () => {
+            const dashboard = require(path.join(projectRoot, "src/dashboard"))
+            const port = await freePort()
+            const server = dashboard.init({
+                getToken: () => "synthetic-f15-token", getPort: () => port, graceMs: 20,
+                logError: () => { }, distDir: path.join(projectRoot, "src/dashboard/dist"),
+                deps: {
+                    paths: config.PATHS, state,
+                    collectStats: admin.collectStats, collectContexts: admin.collectContexts, collectHandoffs: admin.collectHandoffs,
+                    executeDashboardCommand: admin.executeDashboardCommand,
+                    approveRowById: async id => ({ ok: true, id }), rejectRowById: async id => ({ ok: true, id }),
+                    reviewDelete: db.reviewDelete, reviewQueueCount: db.reviewQueueCount,
+                    reviewDeleteResult: db.reviewDeleteResult, reviewQueueCountResult: db.reviewQueueCountResult,
+                    buildDigestText: () => "Synthetic digest", topMisses: () => [], logAdminActivity: () => { }
+                }
+            })
+            try {
+                const started = await server.start()
+                const response = await fetch(`http://127.0.0.1:${started.port}/review/approve/1`, {
+                    method: "POST",
+                    headers: { Authorization: "Bearer synthetic-f15-token", "Content-Type": "application/json" },
+                    body: "{}"
+                })
+                const payload = await response.json()
+                assert.equal(response.status, 200)
+                assert.equal(payload.ok, true)
+                assert.equal(payload.remaining, null)
+                assert.equal(payload.remaining_error, "review_store_unavailable")
+                assert.notEqual(payload.remaining, 0)
+            } finally {
+                await server.stop()
+            }
         })
     } finally {
         if (db) { try { db.closeAllDatabases() } catch { } }

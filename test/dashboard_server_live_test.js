@@ -6,6 +6,7 @@ const http = require("http")
 const os = require("os")
 const path = require("path")
 const crypto = require("crypto")
+const freePort = require("./helpers/freePort")
 const projectRoot = process.cwd()
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "brainige-dashboard-server-"))
 const TOKEN = "synthetic-dashboard-token"
@@ -139,9 +140,9 @@ async function main() {
             buildDigestText: () => "Synthetic digest", topMisses: require(path.join(projectRoot, "src/misses")).topMisses,
             logAdminActivity: logging.logAdminActivity
         }
-        server = dashboard.init({ getToken: () => TOKEN, getPort: () => 0, logError: (...args) => loggedErrors.push(args), distDir, deps, graceMs: 100, ticketTtlMs: 60, heartbeatMs: 20, statsTickMs: 0 })
+        const port = await freePort()
+        server = dashboard.init({ getToken: () => TOKEN, getPort: () => port, logError: (...args) => loggedErrors.push(args), distDir, deps, graceMs: 100, ticketTtlMs: 60, heartbeatMs: 20, statsTickMs: 0 })
         const started = await server.start()
-        const port = started.port
 
         await testAsync("static login and assets are public but health stays private", async () => {
             const index = await request(port, "/", { auth: false })

@@ -107,7 +107,7 @@
   .review-page .page-heading { padding-top: var(--space-lg); padding-bottom: var(--space-md); }
   .review-summary, .review-batchbar, .review-entry, .review-result { padding-inline: var(--space-md); }
   .review-summary, .review-batchbar { padding-block: var(--space-2xs); }
-  .review-entry { padding-block: var(--space-sm); }
+  .review-entry { padding-block: var(--space-sm); gap: var(--space-xs); }
   .review-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: var(--space-2xs); }
   .review-toolbar > label { min-width: 0; flex-direction: column; align-items: stretch; gap: var(--space-2xs); }
   .review-toolbar select { width: 100%; min-width: 0; }
@@ -115,7 +115,6 @@
   .review-batchbar > p { flex-basis: 100%; }
   .review-batch-actions { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .review-batch-actions .button { padding-inline: var(--space-xs); }
-  .review-entry { gap: var(--space-xs); }
   .review-expand { margin-top: var(--space-2xs); }
   .review-entry-topline time { margin-left: 0; }
   .review-full { grid-template-columns: minmax(0, 1fr); margin-top: var(--space-2xs); padding-top: var(--space-2xs); }

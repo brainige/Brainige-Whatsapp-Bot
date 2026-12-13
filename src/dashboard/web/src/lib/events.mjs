@@ -27,7 +27,7 @@ export function connectDashboardEvents({
     source.close()
     source = null
   }
-  const scheduleRetry = (reason) => {
+  const scheduleRetry = () => {
     if (closed || retryTimer !== null) return
     closeSource()
     attempts += 1
@@ -69,10 +69,10 @@ export function connectDashboardEvents({
       }
       nextSource.addEventListener('error', () => {
         if (closed || source !== nextSource) return
-        scheduleRetry('stream_error')
+        scheduleRetry()
       })
     } catch {
-      if (!closed && ownGeneration === generation) scheduleRetry('ticket_error')
+      if (!closed && ownGeneration === generation) scheduleRetry()
     }
   }
 

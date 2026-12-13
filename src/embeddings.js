@@ -3,7 +3,6 @@
 
 const { HN_CONFIG, EMBED_CACHE_MAX } = require("./config")
 const state = require("./state")
-const { canonicalize, applyTypoMap } = require("./text")
 
 /* EMBED_CACHE_MAX (25,000) lives in src/config.js with the other
    tunables. Each cached embedding is a 384-float Float32Array (~1.5KB in

@@ -54,6 +54,13 @@ function main() {
     check("newlines flattened inside the record", readLines()[1].includes("MSG: do you deliver to howrah?"))
     check("parseMissLine rejects junk", parseMissLine("not a miss record") === null)
     check("parseMissLine rejects null", parseMissLine(null) === null)
+    const directMultiline = [
+        "2026-10-26T09:15:00.000Z  |  FROM: 919999999999  |  REASON: no_kb_match  |  MSG: first line",
+        "second line"
+    ].join(String.fromCharCode(10))
+    const parsedMultiline = parseMissLine(directMultiline)
+    check("direct multiline parser input keeps its exact message text",
+        parsedMultiline && parsedMultiline.text === ["first line", "second line"].join(String.fromCharCode(10)))
 
     console.log("\n── 3. topMisses groups case/punctuation variants ──")
     clearMisses()

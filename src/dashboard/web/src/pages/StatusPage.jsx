@@ -3,7 +3,7 @@ import DataStatePanel from '../components/DemoDataState.jsx'
 import HeroActionLink from '../components/HeroActionLink.jsx'
 import Icon from '../components/Icons.jsx'
 import { useDashboard } from '../components/DashboardContext.jsx'
-import { createTrailingRunner } from '../data/liveLogic.mjs'
+import { createTrailingRunner, getDisplayedUptimeSeconds } from '../data/liveLogic.mjs'
 
 function formatTime(value) {
   if (!value) return 'Not recorded'
@@ -13,6 +13,15 @@ function formatTime(value) {
 
 function yesNo(value, yes = 'On', no = 'Off') {
   return value ? yes : no
+}
+
+function LiveUptime({ health }) {
+  const [, setClockTick] = useState(0)
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockTick((current) => current + 1), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return <>Local dashboard online · {getDisplayedUptimeSeconds(health, performance.now())}s uptime</>
 }
 
 function MetricGrid({ stats }) {
@@ -156,7 +165,7 @@ export default function StatusPage() {
     { id: 'whatsapp', label: 'WhatsApp', value: client.connected ? 'Connected' : client.active === false ? 'Inactive' : 'Not connected', detail: client.ever_ready ? 'Session has connected before' : 'Waiting for a ready session', tone: client.connected ? 'positive' : 'attention' },
     { id: 'model', label: 'Local model', value: stats.llm_available ? 'Available' : 'Offline', detail: stats.semantic_ready ? 'Semantic model ready' : 'Semantic model not ready', tone: stats.llm_available ? 'positive' : 'attention' },
     { id: 'knowledge', label: 'Knowledge base', value: `${stats.knowledge_entries ?? '—'} entries`, detail: `${stats.embedded_entries ?? '—'} embedded · ${stats.knowledge_hits ?? 0} hits`, tone: 'neutral' },
-    { id: 'review', label: 'Review queue', value: `${stats.pending_review ?? '—'} pending`, detail: stats.pending_review ? 'Human approval required' : 'No entries waiting', tone: stats.pending_review ? 'attention' : 'positive' },
+    { id: 'review', label: 'Review queue', value: stats.review_store_available === false ? 'Review unavailable' : `${stats.pending_review ?? '—'} pending`, detail: stats.review_store_available === false ? 'Storage error — check logs' : stats.pending_review ? 'Human approval required' : 'No entries waiting', tone: stats.review_store_available === false || stats.pending_review ? 'attention' : 'positive' },
   ]
 
   return (
@@ -166,7 +175,7 @@ export default function StatusPage() {
           <h1 id="status-title">Every reply. One clear route.</h1>
           <p className="lead">Message flow, local services and review work in one view.</p>
           <div className="status-action"><HeroActionLink href="#/messages">Open messages</HeroActionLink></div>
-          <p className="sample-note live-note"><span className={`live-dot live-dot--${connection}`} />{health ? `Local dashboard online · ${Math.floor(health.uptime_s || 0)}s uptime` : 'Reading local service health'}</p>
+          <p className="sample-note live-note"><span className={`live-dot live-dot--${connection}`} />{health ? <LiveUptime health={health} /> : 'Reading local service health'}</p>
         </div>
         <div className="route-map-region" role="group" aria-label="Interactive message routes" />
         <dl className="service-rail" aria-label="Live service health" aria-busy={loading}>

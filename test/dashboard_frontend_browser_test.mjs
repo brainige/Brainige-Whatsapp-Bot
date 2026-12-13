@@ -19,9 +19,10 @@ import { existsSync, readdirSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import puppeteer from 'puppeteer'
+import puppeteer from 'puppeteer-core'
 import { ADMIN_GROUPS } from '../src/dashboard/web/src/data/adminData.mjs'
 import { buildAdminRequest } from '../src/dashboard/web/src/data/adminRequests.mjs'
+import { isAllowedRequestUrl } from './helpers/requestOrigin.mjs'
 
 // page.evaluate/$eval below execute only fixed test-authored functions against
 // the synthetic loopback demo. No page text or untrusted string is evaluated.
@@ -155,8 +156,9 @@ function startStaticServer(root) {
         const body = request.method === 'POST' ? await readBody(request) : {}
         requests.push({ method: request.method, path: pathname, query: Object.fromEntries(requestUrl.searchParams), body })
         if (heldGets.has(pathname)) {
-          const gate = heldGets.get(pathname)
-          heldGets.delete(pathname)
+          const queue = heldGets.get(pathname)
+          const gate = queue.shift()
+          if (!queue.length) heldGets.delete(pathname)
           await gate.promise
           if (gate.status) { sendJson(response, gate.status, { ok: false, error: 'unit_test_failure' }); return }
         }
@@ -266,7 +268,9 @@ function startStaticServer(root) {
       holdNextGet: (path, status = 0) => {
         const gate = { status }
         gate.promise = new Promise((resolveGate) => { gate.release = resolveGate })
-        heldGets.set(path, gate)
+        const queue = heldGets.get(path) || []
+        queue.push(gate)
+        heldGets.set(path, queue)
         return gate
       },
       partialNextReviewBatch: (ids) => { partialBatchIds = new Set(ids) },
@@ -293,11 +297,8 @@ function newestVersionDir(directory) {
 }
 
 function resolveChromeExecutable() {
+  if (process.env.PUPPETEER_EXECUTABLE_PATH) return process.env.PUPPETEER_EXECUTABLE_PATH
   const candidates = []
-  if (process.env.PUPPETEER_EXECUTABLE_PATH) candidates.push(process.env.PUPPETEER_EXECUTABLE_PATH)
-  try {
-    candidates.push(puppeteer.executablePath())
-  } catch { /* cache not configured; fall through to the explicit search */ }
   const cacheDir = process.env.PUPPETEER_CACHE_DIR
   if (cacheDir && existsSync(cacheDir)) {
     for (const family of ['chrome', 'chrome-headless-shell']) {
@@ -329,6 +330,7 @@ const failures = []
 const tests = []
 const pageErrors = []
 const consoleErrors = []
+const externalRequests = []
 
 function test(name, run) {
   tests.push({ name, run })
@@ -375,10 +377,11 @@ function makePage(browser, origin) {
         request.respond({ status: 204, contentType: 'image/x-icon', body: '' })
         return
       }
-      if (url.startsWith(origin) || url.startsWith('about:') || url.startsWith('data:')) {
+      if (isAllowedRequestUrl(url, origin)) {
         request.continue()
         return
       }
+      externalRequests.push(url)
       request.abort()
     })).then(() => page)
   })
@@ -1158,9 +1161,211 @@ test('history snapshots retain stable chat arrivals injected while GET history i
   await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('In-flight chat survives older history'), WAIT_OPTIONS)
 })
 
-test('history clear uses the empty server snapshot instead of resurrecting loaded messages', async () => {
+test('F-23 a pre-history live arrival survives the following stale history snapshot', async () => {
   await gotoDemoRoute(page, origin, 'messages')
   await page.waitForSelector('.message-history', WAIT_OPTIONS)
+  const initialRecordedCount = await page.$eval('.message-detail-header p', (node) => Number(node.textContent.match(/(\d+) recorded messages/)?.[1]))
+  const listGate = mockApi.holdNextGet('/chats')
+  const historyGate = mockApi.holdNextGet('/chats/chat-dm')
+  const historyRequestsBefore = mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length
+  const listRequestsBefore = mockApi.requests.filter((row) => row.path === '/chats').length
+  await page.click('.incoming-actions button:nth-child(2)')
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats').length === listRequestsBefore; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(mockApi.requests.filter((row) => row.path === '/chats').length > listRequestsBefore, true)
+  const message = { id: 'pre-history-gap-arrival', direction: 'them', time: '2026-12-07T11:06:00Z', body: 'Arrival before history tracking survives', media: null, replyTo: null }
+  mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: message.body, timestamp: 150, message })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Arrival before history tracking survives'), WAIT_OPTIONS)
+  // The list and history snapshots are genuinely older than the live arrival.
+  // Replaying it must not let the already-incremented live count fall.
+  listGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length === historyRequestsBefore; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length > historyRequestsBefore, true)
+  const historyResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  historyGate.release()
+  await historyResponse
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Arrival before history tracking survives'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.conversation-list', (node) => node.textContent.includes('Arrival before history tracking survives')), true)
+  assert.equal(await page.$eval('.message-detail-header p', (node, expected) => node.textContent.includes(`${expected} recorded messages`), initialRecordedCount + 1), true)
+})
+
+test('F-23 over 500 history arrivals keep the newest 200 in exact order', async () => {
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.waitForSelector('.message-history', WAIT_OPTIONS)
+  const initialRecordedCount = await page.$eval('.message-detail-header p', (node) => Number(node.textContent.match(/(\d+) recorded messages/)?.[1]))
+  const historyRequestsBefore = mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length
+  const historyGate = mockApi.holdNextGet('/chats/chat-dm')
+  await page.click('.incoming-actions button:nth-child(2)')
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length === historyRequestsBefore; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length > historyRequestsBefore, true)
+  for (let index = 1; index <= 501; index += 1) {
+    const message = { id: `bulk-history-${index}`, direction: 'them', time: '2026-12-07T12:00:00Z', body: `Bulk arrival ${index}`, media: null, replyTo: null }
+    mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: message.body, timestamp: 1000 + index, message })
+  }
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Bulk arrival 501'), WAIT_OPTIONS)
+  const historyResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  historyGate.release()
+  await historyResponse
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const bodies = await page.$$eval('.message-history .message-item', (nodes) => nodes.map((node) => node.textContent))
+  assert.equal(bodies.length, 200)
+  assert.equal(bodies[0].includes('Bulk arrival 302'), true)
+  assert.equal(bodies.at(-1).includes('Bulk arrival 501'), true)
+  assert.equal(await page.$eval('.message-detail-header p', (node, expected) => node.textContent.includes(`${expected} recorded messages`), initialRecordedCount + 501), true)
+  assert.equal(await page.$eval('.conversation-list', (node) => node.textContent.includes('Bulk arrival 501')), true)
+})
+
+test('F-23 list eviction clears stale history arrivals before a chat returns', async () => {
+  const groupShell = mockApi.state.chats.find((row) => row.id === 'chat-group')
+  const dmShell = { id: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: 'Server restored', time: '2026-12-07T12:30:00Z', timestamp: 300, direction: 'you', messageCount: 0 }
+  mockApi.state.chats = [dmShell, groupShell]
+  mockApi.state.messages['chat-dm'] = []
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.message-detail', WAIT_OPTIONS)
+  const stale = { id: 'stale-journal-after-eviction', direction: 'them', time: '2026-12-07T12:31:00Z', body: 'Stale journal must not return', media: null, replyTo: null }
+  mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: stale.body, timestamp: 301, message: stale })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Stale journal must not return'), WAIT_OPTIONS)
+  mockApi.state.chats = [groupShell]
+  await page.click('.incoming-actions button:nth-child(2)')
+  await page.waitForFunction(() => !document.querySelector('[data-conversation-id="chat-dm"]'), WAIT_OPTIONS)
+  mockApi.state.chats = [dmShell, groupShell]
+  await page.click('.incoming-actions button:nth-child(2)')
+  await page.waitForSelector('[data-conversation-id="chat-dm"]', WAIT_OPTIONS)
+  const restoredHistory = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  await page.click('[data-conversation-id="chat-dm"]')
+  await restoredHistory
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  await page.waitForFunction(() => document.querySelector('.message-detail')?.textContent.includes('No retained messages'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.message-detail', (node) => node.textContent.includes('Stale journal must not return')), false)
+})
+
+test('F-23 an old in-flight response cannot overwrite history after eviction and reentry', async () => {
+  const groupShell = mockApi.state.chats.find((row) => row.id === 'chat-group')
+  const oldMessage = { id: 'pre-eviction-history', direction: 'them', time: '2026-12-07T12:40:00Z', body: 'Pre-eviction stale history', media: null, replyTo: null }
+  const newMessage = { id: 'replacement-history', direction: 'bot', time: '2026-12-07T12:41:00Z', body: 'Replacement current history', media: null, replyTo: null }
+  const oldShell = { id: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: oldMessage.body, time: oldMessage.time, timestamp: 300, direction: 'them', messageCount: 1 }
+  mockApi.state.chats = [oldShell, groupShell]
+  mockApi.state.messages['chat-dm'] = [oldMessage]
+  await gotoDemoRoute(page, origin, 'status')
+  const requestsBefore = mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length
+  const oldGate = mockApi.holdNextGet('/chats/chat-dm')
+  await gotoDemoRoute(page, origin, 'messages')
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length === requestsBefore; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length > requestsBefore, true)
+  mockApi.state.chats = [groupShell]
+  mockApi.broadcast('resync', {})
+  await page.waitForFunction(() => !document.querySelector('[data-conversation-id="chat-dm"]'), WAIT_OPTIONS)
+  const newShell = { ...oldShell, preview: newMessage.body, time: newMessage.time, timestamp: 400, direction: 'bot' }
+  mockApi.state.chats = [newShell, groupShell]
+  mockApi.state.messages['chat-dm'] = [newMessage]
+  const replacementGate = mockApi.holdNextGet('/chats/chat-dm')
+  mockApi.broadcast('resync', {})
+  await page.waitForSelector('[data-conversation-id="chat-dm"]', WAIT_OPTIONS)
+  const replacementResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  await page.click('[data-conversation-id="chat-dm"]')
+  replacementGate.release()
+  await replacementResponse
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Replacement current history'), WAIT_OPTIONS)
+  mockApi.state.messages['chat-dm'] = [oldMessage]
+  const oldResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  oldGate.release()
+  await oldResponse
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(await page.$eval('.message-history', (node) => node.textContent.includes('Replacement current history')), true)
+  assert.equal(await page.$eval('.message-history', (node) => node.textContent.includes('Pre-eviction stale history')), false)
+})
+
+test('F-23 a superseded history failure cannot banner a successful replacement', async () => {
+  const groupShell = mockApi.state.chats.find((row) => row.id === 'chat-group')
+  const currentMessage = { id: 'current-after-old-error', direction: 'them', time: '2026-12-07T12:45:00Z', body: 'Current after old error', media: null, replyTo: null }
+  mockApi.state.chats = [{ id: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: currentMessage.body, time: currentMessage.time, timestamp: 450, direction: 'them', messageCount: 1 }, groupShell]
+  mockApi.state.messages['chat-dm'] = [currentMessage]
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Current after old error'), WAIT_OPTIONS)
+  const requestsBefore = mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length
+  const oldFailure = mockApi.holdNextGet('/chats/chat-dm', 503)
+  await page.click('.incoming-actions button:nth-child(2)')
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length === requestsBefore; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  const replacementGate = mockApi.holdNextGet('/chats/chat-dm')
+  mockApi.broadcast('resync', {})
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length < requestsBefore + 2; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  const replacementResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  replacementGate.release()
+  await replacementResponse
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Current after old error'), WAIT_OPTIONS)
+  oldFailure.release()
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(await page.$('.message-detail .inline-error'), null)
+  assert.equal(await page.$eval('.message-history', (node) => node.textContent.includes('Current after old error')), true)
+})
+
+test('F-23 an older zero snapshot cannot erase a pre-request live arrival count', async () => {
+  const groupShell = mockApi.state.chats.find((row) => row.id === 'chat-group')
+  const seed = { id: 'older-zero-seed', direction: 'them', time: '2026-12-07T12:46:00Z', body: 'Older zero seed', media: null, replyTo: null }
+  mockApi.state.chats = [{ id: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: seed.body, time: seed.time, timestamp: 450, direction: 'them', messageCount: 1 }, groupShell]
+  mockApi.state.messages['chat-dm'] = [seed]
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Older zero seed'), WAIT_OPTIONS)
+  const arrival = { id: 'arrival-before-older-zero-request', direction: 'them', time: '2026-12-07T12:47:00Z', body: 'Arrival before older zero request', media: null, replyTo: null }
+  mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: arrival.body, timestamp: 451, message: arrival })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Arrival before older zero request'), WAIT_OPTIONS)
+  mockApi.state.messages['chat-dm'] = [arrival]
+  Object.assign(mockApi.state.chats.find((row) => row.id === 'chat-dm'), { preview: '', messageCount: 0, timestamp: 2 })
+  const listGate = mockApi.holdNextGet('/chats')
+  const historyGate = mockApi.holdNextGet('/chats/chat-dm')
+  await page.click('.incoming-actions button:nth-child(2)')
+  listGate.release()
+  const historyResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  historyGate.release()
+  await historyResponse
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Arrival before older zero request'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.message-detail-header p', (node) => node.textContent.includes('2 recorded messages')), true)
+})
+
+test('F-23 an authoritative clear still wins when an arrival raced the list request', async () => {
+  const groupShell = mockApi.state.chats.find((row) => row.id === 'chat-group')
+  const seed = { id: 'clear-race-seed', direction: 'them', time: '2026-12-07T12:47:00Z', body: 'Clear race seed', media: null, replyTo: null }
+  mockApi.state.chats = [{ id: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: seed.body, time: seed.time, timestamp: 450, direction: 'them', messageCount: 1 }, groupShell]
+  mockApi.state.messages['chat-dm'] = [seed]
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Clear race seed'), WAIT_OPTIONS)
+  const listGate = mockApi.holdNextGet('/chats')
+  const historyGate = mockApi.holdNextGet('/chats/chat-dm')
+  await page.click('.incoming-actions button:nth-child(2)')
+  const arrival = { id: 'arrival-before-authoritative-clear', direction: 'them', time: '2026-12-07T12:48:00Z', body: 'Arrival before authoritative clear', media: null, replyTo: null }
+  mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: arrival.body, timestamp: 451, message: arrival })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Arrival before authoritative clear'), WAIT_OPTIONS)
+  mockApi.state.messages['chat-dm'] = []
+  Object.assign(mockApi.state.chats.find((row) => row.id === 'chat-dm'), { preview: '', messageCount: 0, timestamp: 451 })
+  listGate.release()
+  const historyResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
+  historyGate.release()
+  await historyResponse
+  await page.waitForFunction(() => document.querySelector('.message-detail')?.textContent.includes('No retained messages'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.message-detail-header p', (node) => node.textContent.includes('0 recorded messages')), true)
+})
+
+test('history clear uses the empty server snapshot instead of resurrecting loaded messages', async () => {
+  mockApi.state.messages['chat-dm'] = [{ id: 'history-clear-seed', direction: 'them', time: '2026-12-07T09:00:00Z', body: 'Hours question', media: null, replyTo: null }]
+  Object.assign(mockApi.state.chats.find((row) => row.id === 'chat-dm'), { preview: 'Hours question', messageCount: 1 })
+  await gotoDemoRoute(page, origin, 'messages')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Hours question'), WAIT_OPTIONS)
   mockApi.state.messages['chat-dm'] = []
   mockApi.state.chats.find((row) => row.id === 'chat-dm').messageCount = 0
   await page.click('.incoming-actions button:nth-child(2)')
@@ -1215,6 +1420,206 @@ test('Review cursor pagination loads the next page without clearing cross-page s
   await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('105 pending · 105 loaded'), WAIT_OPTIONS)
   assert.match(await page.$eval('.review-batchbar', (node) => node.textContent), /1 selected across loaded pages/)
   assert.equal(await page.$eval('.review-entry .review-select input', (node) => node.checked), true)
+})
+
+test('F-22 load-next and a trailing refresh keep appended rows and cursor', async () => {
+  mockApi.state.review = Array.from({ length: 105 }, (_, index) => ({
+    id: 401 + index, question: `Deferred page question ${401 + index}`, answer: `Deferred page answer ${401 + index}`,
+    context: 'Deferred pagination context', source: 'Unit learning', createdAt: '2026-12-07T11:08:00Z', timestamp: index,
+  }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('105 pending · 100 loaded'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  const requestsBefore = mockApi.requests.filter((row) => row.path === '/review').length
+  const gate = mockApi.holdNextGet('/review')
+  await page.click('.review-result .text-link')
+  await page.click('.review-pagination button')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  mockApi.broadcast('review', { action: 'refresh-during-append' })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  gate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/review').length < requestsBefore + 3; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(mockApi.requests.filter((row) => row.path === '/review').length >= requestsBefore + 3, true)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const reviewRequests = mockApi.requests.filter((row) => row.path === '/review').slice(-3)
+  assert.deepEqual(reviewRequests.map((row) => row.query.cursor), [undefined, '500', undefined])
+  assert.equal(await page.$eval('.review-summary', (node) => node.textContent.includes('105 pending · 105 loaded')), true)
+  assert.equal(await page.$eval('.review-list', (node) => node.textContent.includes('Deferred page question 505')), true)
+  assert.equal(await page.$('.review-pagination'), null)
+})
+
+test('F-22 preserved refresh exposes pagination when the queue grows again', async () => {
+  mockApi.state.review = Array.from({ length: 105 }, (_, index) => ({
+    id: 601 + index, question: `Growing page question ${601 + index}`, answer: `Growing page answer ${601 + index}`,
+    context: 'Growing pagination context', source: 'Unit learning', createdAt: '2026-12-07T11:09:00Z', timestamp: index,
+  }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('105 pending · 100 loaded'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  const requestsBefore = mockApi.requests.filter((row) => row.path === '/review').length
+  const firstGate = mockApi.holdNextGet('/review')
+  const appendGate = mockApi.holdNextGet('/review')
+  const trailingGate = mockApi.holdNextGet('/review')
+  await page.click('.review-result .text-link')
+  await page.click('.review-pagination button')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  mockApi.broadcast('review', { action: 'refresh-during-growth' })
+  firstGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/review').length < requestsBefore + 2; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  appendGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/review').length < requestsBefore + 3; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  mockApi.state.review.push({ id: 706, question: 'New high ID after append', answer: 'Must become loadable', context: 'Growth context', source: 'Unit learning', createdAt: '2026-12-07T11:10:00Z', timestamp: 106 })
+  trailingGate.release()
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(await page.$eval('.review-summary', (node) => node.textContent.includes('106 pending · 105 loaded')), true)
+  assert.ok(await page.$('.review-pagination button'), 'the new page must be reachable without a manual reset')
+  await page.click('.review-pagination button')
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('106 pending · 106 loaded'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.review-list', (node) => node.textContent.includes('New high ID after append')), true)
+  assert.equal(mockApi.requests.filter((row) => row.path === '/review').at(-1).query.cursor, '705')
+})
+
+test('F-22 mutation stays busy until its forced refresh actually runs', async () => {
+  mockApi.state.review = [801, 802].map((id) => ({ id, question: `Mutation wait ${id}`, answer: `Answer ${id}`, context: 'Mutation wait context', source: 'Unit learning', createdAt: '2026-12-07T12:50:00Z' }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.review-entry', WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  const gate = mockApi.holdNextGet('/review')
+  await page.click('.review-result .text-link')
+  await page.click('.review-entry [data-review-action="approve"]')
+  await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+  const approvalResponsePromise = page.waitForResponse((response) => response.url().includes('/review/approve/801'), WAIT_OPTIONS)
+  await page.click('.demo-confirm-actions .button--primary')
+  const approvalResponse = await approvalResponsePromise
+  const approvalPayload = await approvalResponse.json()
+  assert.equal(approvalResponse.status(), 200, JSON.stringify(approvalPayload))
+  const mutationResult = await page.$eval('.review-result', (node) => node.textContent)
+  assert.match(mutationResult, /Executing the confirmed review action and refreshing the queue/)
+  assert.equal(await page.$eval('.review-entry [data-review-action="approve"]', (node) => node.disabled), true)
+  gate.release()
+  await page.waitForFunction(() => !document.querySelector('.review-list')?.textContent.includes('Mutation wait 801'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.review-result')?.textContent.includes('#801 approved'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.review-entry [data-review-action="approve"]', (node) => node.disabled), false)
+})
+
+test('F-22 forced mutation refresh cannot overtake an older append', async () => {
+  mockApi.state.review = Array.from({ length: 105 }, (_, index) => ({
+    id: 901 + index, question: `Forced ordering ${901 + index}`, answer: `Answer ${901 + index}`,
+    context: 'Forced ordering context', source: 'Unit learning', createdAt: '2026-12-07T12:55:00Z', timestamp: index,
+  }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('105 pending · 100 loaded'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  const activeGate = mockApi.holdNextGet('/review')
+  const refreshGate = mockApi.holdNextGet('/review')
+  const appendGate = mockApi.holdNextGet('/review')
+  const forcedGate = mockApi.holdNextGet('/review')
+  await page.click('.review-result .text-link')
+  mockApi.broadcast('review', { action: 'ordinary-refresh-before-append' })
+  await page.click('.review-pagination button')
+  await page.click('.review-entry [data-review-action="approve"]')
+  await page.waitForSelector('.demo-confirm[open]', WAIT_OPTIONS)
+  const approvalResponse = page.waitForResponse((response) => response.url().includes('/review/approve/901'), WAIT_OPTIONS)
+  await page.click('.demo-confirm-actions .button--primary')
+  await approvalResponse
+  activeGate.release()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  refreshGate.release()
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(await page.$eval('.review-entry [data-review-action="approve"]', (node) => node.disabled), true)
+  appendGate.release()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  forcedGate.release()
+  await page.waitForFunction(() => document.querySelector('.review-result')?.textContent.includes('#901 approved'), WAIT_OPTIONS)
+  assert.equal(await page.$eval('.review-summary', (node) => node.textContent.includes('104 pending · 100 loaded')), true)
+  assert.ok(await page.$('.review-pagination button'))
+  const cursors = mockApi.requests.filter((row) => row.path === '/review').slice(-4).map((row) => row.query.cursor)
+  assert.deepEqual(cursors, [undefined, undefined, '1000', undefined])
+})
+
+test('F-22 preserved hasMore clears when removals make every row loaded', async () => {
+  mockApi.state.review = Array.from({ length: 205 }, (_, index) => ({
+    id: 1101 + index, question: `Shrinking queue ${1101 + index}`, answer: `Answer ${1101 + index}`,
+    context: 'Shrinking queue context', source: 'Unit learning', createdAt: '2026-12-07T12:56:00Z', timestamp: index,
+  }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('205 pending · 100 loaded'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  const requestsBefore = mockApi.requests.filter((row) => row.path === '/review').length
+  const firstGate = mockApi.holdNextGet('/review')
+  const appendGate = mockApi.holdNextGet('/review')
+  const trailingGate = mockApi.holdNextGet('/review')
+  await page.click('.review-result .text-link')
+  await page.click('.review-pagination button')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  mockApi.broadcast('review', { action: 'refresh-before-shrink' })
+  firstGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/review').length < requestsBefore + 2; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  appendGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/review').length < requestsBefore + 3; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  mockApi.state.review = mockApi.state.review.filter((row) => row.id <= 1300)
+  trailingGate.release()
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(await page.$('.review-pagination'), null)
+})
+
+test('F-22 deleted loaded rows cannot hide the remaining Review tail', async () => {
+  mockApi.state.review = Array.from({ length: 305 }, (_, index) => ({
+    id: 1401 + index, question: `Deleted loaded row ${1401 + index}`, answer: `Answer ${1401 + index}`,
+    context: 'Deleted loaded context', source: 'Unit learning', createdAt: '2026-12-07T12:57:00Z', timestamp: index,
+  }))
+  await gotoDemoRoute(page, origin, 'review')
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('305 pending · 100 loaded'), WAIT_OPTIONS)
+  await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  const requestsBefore = mockApi.requests.filter((row) => row.path === '/review').length
+  const firstGate = mockApi.holdNextGet('/review')
+  const appendGate = mockApi.holdNextGet('/review')
+  const trailingGate = mockApi.holdNextGet('/review')
+  await page.click('.review-result .text-link')
+  await page.click('.review-pagination button')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  mockApi.broadcast('review', { action: 'refresh-before-loaded-deletions' })
+  firstGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/review').length < requestsBefore + 2; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  const deletedIds = new Set(Array.from({ length: 150 }, (_, index) => 1401 + index))
+  mockApi.state.review = mockApi.state.review.filter((row) => !deletedIds.has(row.id))
+  for (const id of deletedIds) mockApi.broadcast('review', { action: 'deleted', id })
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  appendGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/review').length < requestsBefore + 3; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  trailingGate.release()
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(await page.$eval('.review-summary', (node) => node.textContent.includes('155 pending · 100 loaded')), true)
+  assert.ok(await page.$('.review-pagination button'), 'the remaining tail must stay reachable after loaded-row deletions')
+  await page.click('.review-pagination button')
+  await page.waitForFunction(() => document.querySelector('.review-summary')?.textContent.includes('155 pending · 155 loaded'), WAIT_OPTIONS)
+  assert.equal(mockApi.requests.filter((row) => row.path === '/review').at(-1).query.cursor, '1650')
 })
 
 test('Review single actions and partial commits are loud and block immediate reapproval', async () => {
@@ -1343,6 +1748,31 @@ test('Status list rows execute removals and Teach-this opens an in-memory train 
   assert.equal(await page.evaluate(() => window.location.hash), '#/admin')
 })
 
+test('F-24 Status uptime advances with monotonic time and no extra health request', async () => {
+  await gotoDemoRoute(page, origin, 'status')
+  await page.waitForFunction(() => document.querySelector('.live-note')?.textContent.includes('uptime'), WAIT_OPTIONS)
+  const initialUptime = await page.$eval('.live-note', (node) => Number(node.textContent.match(/(\d+)s uptime/)?.[1]))
+  const minimumUptime = initialUptime + 10
+  const healthRequestsBefore = mockApi.requests.filter((row) => row.path === '/health').length
+  try {
+    await page.evaluate(() => {
+      window.__p2OriginalPerformanceNow = performance.now.bind(performance)
+      performance.now = () => window.__p2OriginalPerformanceNow() + 10000
+    })
+    // No SSE event or stats refresh: the local clock must render by itself.
+    await page.waitForFunction((minimum) => {
+      const current = Number(document.querySelector('.live-note')?.textContent.match(/(\d+)s uptime/)?.[1])
+      return current >= minimum
+    }, WAIT_OPTIONS, minimumUptime)
+    assert.equal(mockApi.requests.filter((row) => row.path === '/health').length, healthRequestsBefore)
+  } finally {
+    await page.evaluate(() => {
+      if (window.__p2OriginalPerformanceNow) performance.now = window.__p2OriginalPerformanceNow
+      delete window.__p2OriginalPerformanceNow
+    })
+  }
+})
+
 test('Status coalesces stats ticks during a deferred old response into one trailing refresh', async () => {
   await gotoDemoRoute(page, origin, 'status')
   await page.waitForFunction(() => document.querySelector('.connection-badge strong')?.textContent === 'Live', WAIT_OPTIONS)
@@ -1460,6 +1890,7 @@ test('logout warns when the saved token cannot be cleared from browser storage',
 
 test('the live pages run without uncaught errors or unexpected console errors', async () => {
   assert.deepEqual(pageErrors, [], `uncaught page errors: ${pageErrors.join(' | ')}`)
+  assert.deepEqual(externalRequests, [], `external browser requests: ${externalRequests.join(' | ')}`)
   const unexpected = consoleErrors.filter((message) => !/Failed to load resource: the server responded with a status of (401|503)/.test(message))
   assert.deepEqual(unexpected, [], `console errors: ${unexpected.join(' | ')}`)
 })

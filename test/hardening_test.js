@@ -243,6 +243,63 @@ async function main() {
             getOpts.length >= 3 && getOpts.every(o => o && o.timeout === 8000))
     }
 
+    /* P2 F-22: response Cache-Control, not a fixed 24h rule, owns VT caching. */
+    console.log("\n── F-22: VT verdict caching honors response directives ──")
+    check("the cache-directive policy helper is exposed", typeof security.verdictCacheTtlMs === "function")
+    {
+        const savedCache = new Map(state.urlCache)
+        const savedNextAllowedAt = state.vtBucket.nextAllowedAt
+        const savedWaiters = state.vtBucket.waiters
+        const axios = require("axios")
+        const originalPost = axios.post
+        const originalGet = axios.get
+        const cachedURL = "https://f22-cache.example.com/x"
+        const noStoreURL = "https://f22-no-store.example.com/x"
+        let reportCalls = 0
+        try {
+            state.urlCache.clear()
+            state.vtBucket.nextAllowedAt = 0
+            state.vtBucket.waiters = 0
+            security.vtInitForTests({ minIntervalMs: 1 })
+            axios.post = async () => ({ data: { data: { id: `f22-${++reportCalls}` } } })
+            axios.get = async () => ({
+                headers: { "Cache-Control": "public, max-age=3600" },
+                data: { data: { attributes: { stats: { malicious: 0, suspicious: 0 } } } }
+            })
+            await security.checkURLDetailed(cachedURL, "testg", TEST_USER, null, "dm", "")
+            const cached = state.urlCache.get(new URL(cachedURL).href)
+            check("fresh public cache lifetime is capped at five minutes", cached && cached.ttlMs === 300000)
+            await security.checkURLDetailed(cachedURL, "testg", TEST_USER, null, "dm", "")
+            check("a fresh public cache hit avoids a second VT report", reportCalls === 1)
+            axios.get = async () => ({
+                headers: { "cache-control": "no-store" },
+                data: { data: { attributes: { stats: { malicious: 0, suspicious: 0 } } } }
+            })
+            await security.checkURLDetailed(noStoreURL, "testg", TEST_USER, null, "dm", "")
+            check("a no-store verdict is never inserted into the cache", !state.urlCache.has(new URL(noStoreURL).href))
+            if (typeof security.verdictCacheTtlMs === "function") {
+                const cases = [
+                    [undefined, 0], [{}, 0],
+                    [{ "cache-control": "no-cache" }, 0],
+                    [{ "cache-control": "must-revalidate, public, max-age=60" }, 0],
+                    [{ "cache-control": "private, max-age=60" }, 0],
+                    [{ "cache-control": "max-age=60" }, 0],
+                    [{ "cache-control": "public, max-age=1" }, 1000]
+                ]
+                check("missing, negative, non-public, and short fresh directives are distinguished",
+                    cases.every(([headers, expected]) => security.verdictCacheTtlMs(headers) === expected))
+            }
+        } finally {
+            axios.post = originalPost
+            axios.get = originalGet
+            state.urlCache.clear()
+            for (const [key, value] of savedCache) state.urlCache.set(key, value)
+            state.vtBucket.nextAllowedAt = savedNextAllowedAt
+            state.vtBucket.waiters = savedWaiters
+            security.vtInitForTests({ minIntervalMs: 20000 })
+        }
+    }
+
     /* P0 F-01: local queue saturation must not look like a safe VT verdict. */
     {
         const previousNextAllowedAt = state.vtBucket.nextAllowedAt
@@ -438,7 +495,77 @@ async function main() {
         check("a genuine message still parses as a user turn", turns.some(t => t.role === "user" && (t.content || "").includes("hello there")))
     }
 
-    /* ═══════════ S5/S6: folder-name + log forgery ═══════════ */
+    /* ═══════════ P1 F-18: bounded, topic-aware LLM history ═══════════ */
+    {
+        const axios = require("axios")
+        const { llmCtxFilePath } = require("../src/memory")
+        const historyPath = llmCtxFilePath(TEST_USER, null)
+        const historyLines = []
+        for (let i = 0; i < 30; i++) historyLines.push(`[12/11/2026, 10:00:01 am] ${i % 2 ? "BOT" : "USER"}: turn ${i}`)
+        fs.writeFileSync(historyPath, historyLines.join("\n") + "\n")
+        const options = { maxTurns: 4, maxChars: 45, maxTurnChars: 40, readBytes: 4096 }
+        const bounded = llm.buildLLMTurnHistory(TEST_USER, null, options)
+        check("history keeps only the latest turns within its character budget",
+            bounded.length <= 4 && bounded[bounded.length - 1].content.includes("turn 29") &&
+            bounded.reduce((sum, turn) => sum + turn.content.length, 0) <= 45)
+
+        fs.writeFileSync(historyPath, [
+            "[12/11/2026, 10:00:01 am] USER: Tell me about person A2",
+            "[12/11/2026, 10:00:02 am] BOT: A2 is the earlier topic",
+            "[12/11/2026, 10:00:03 am] --- TOPIC SHIFT ---",
+            "[12/11/2026, 10:00:04 am] USER: Now I mean person B2",
+            "[12/11/2026, 10:00:05 am] BOT: B2 is the current topic",
+            "[12/11/2026, 10:00:06 am] USER: I am choosing locations F5 and F7"
+        ].join("\n") + "\n")
+        const shifted = llm.buildLLMTurnHistory(TEST_USER, null, { maxTurns: 10, maxChars: 1000, maxTurnChars: 100, readBytes: 4096 })
+        check("the latest explicit topic shift drops older people and locations",
+            !shifted.some(turn => turn.content.includes("person A2")) &&
+            shifted.some(turn => turn.content.includes("person B2")) &&
+            shifted[shifted.length - 1].content.includes("F5 and F7"))
+
+        const topicPrompt = llm.buildSystemPrompt("")
+        check("the prompt generically prioritizes the newest related person or plan",
+            topicPrompt.includes("most recent related messages"))
+
+        const largeLines = []
+        for (let i = 0; i < 5000; i++) largeLines.push(`[12/11/2026, 10:00:01 am] USER: large history turn ${i}`)
+        fs.writeFileSync(historyPath, largeLines.join("\n") + "\n")
+        const originalReadFileSync = fs.readFileSync
+        let tailTurns = null
+        try {
+            fs.readFileSync = () => { throw new Error("TESTG whole-file read") }
+            tailTurns = llm.buildLLMTurnHistory(TEST_USER, null, { maxTurns: 2, maxChars: 1000, maxTurnChars: 100, readBytes: 4096 })
+        } finally {
+            fs.readFileSync = originalReadFileSync
+        }
+        check("history uses a bounded tail read instead of the whole file",
+            Array.isArray(tailTurns) && tailTurns.length > 0 && tailTurns[tailTurns.length - 1].content.includes("large history turn 4999"))
+
+        state.llmAvailable = true
+        const originalAxiosPost = axios.post
+        let posted = null
+        try {
+            axios.post = async (url, body) => {
+                posted = body
+                return { data: { choices: [{ message: { content: "Sure." } }] } }
+            }
+            await llm.callLLM("Where should the next meeting be?", TEST_USER, null, options)
+            check("the current question remains the final user turn after capping",
+                posted && posted.messages[posted.messages.length - 1].role === "user" &&
+                posted.messages[posted.messages.length - 1].content === "Where should the next meeting be?" &&
+                posted.messages.length <= 5)
+            const longCurrent = "x".repeat(100) + "CURRENT_QUESTION_END"
+            await llm.callLLM(longCurrent, TEST_USER, null, options)
+            check("an oversized current question keeps its ending with an omission marker",
+                posted && posted.messages[posted.messages.length - 1].content.endsWith("CURRENT_QUESTION_END") &&
+                posted.messages[posted.messages.length - 1].content.includes("older text omitted"))
+        } finally {
+            axios.post = originalAxiosPost
+            state.llmAvailable = false
+        }
+    }
+
+    /* ═══════════ S5/S6: dot-only group names + newline log forgery ═══════════ */
     console.log("\n── S5/S6: dot-only group names + newline log forgery ──")
     check("group name '..' → unnamed_group (no parent-directory escape)",
         sanitizeFolderName("..") === "unnamed_group" && sanitizeFolderName("...") === "unnamed_group")

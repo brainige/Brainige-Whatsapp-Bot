@@ -24,12 +24,12 @@ async function main() {
     let embeddingEnabled = false
     let persistentCacheWrites = 0
     let throwPersistentCache = false
-    embeddings.getEmbedding = async () => embeddingEnabled ? Float32Array.from([0.25, 0.5, 0.75]) : null
-    embedCache.getCachedEmbedding = () => null
-    embedCache.setCachedEmbedding = () => {
-        persistentCacheWrites++
-        if (throwPersistentCache) throw new Error("synthetic persistent embedding-cache failure")
-    }
+    let embeddingImpl
+    let getCachedEmbeddingImpl
+    let setCachedEmbeddingImpl
+    embeddings.getEmbedding = (...args) => embeddingImpl(...args)
+    embedCache.getCachedEmbedding = (...args) => getCachedEmbeddingImpl(...args)
+    embedCache.setCachedEmbedding = (...args) => setCachedEmbeddingImpl(...args)
     db = require(path.join(projectRoot, "src/db"))
     const knowledge = require(path.join(projectRoot, "src/knowledge"))
     const admin = require(path.join(projectRoot, "src/admin"))
@@ -56,6 +56,12 @@ async function main() {
         embeddingEnabled = false
         persistentCacheWrites = 0
         throwPersistentCache = false
+        embeddingImpl = async () => embeddingEnabled ? Float32Array.from([0.25, 0.5, 0.75]) : null
+        getCachedEmbeddingImpl = () => null
+        setCachedEmbeddingImpl = () => {
+            persistentCacheWrites++
+            if (throwPersistentCache) throw new Error("synthetic persistent embedding-cache failure")
+        }
         db.knowledgeDB.prepare("DELETE FROM knowledge").run()
         db.reviewDB.prepare("DELETE FROM pending").run()
         state.knowledge.entries = []
@@ -382,6 +388,122 @@ async function main() {
         await knowledge.buildKnowledgeDB()
         assert.equal(entryCount(), 2)
         assert.equal(!!db.knowledgeDB.prepare("SELECT value FROM meta WHERE key = 'build_hash'").get(), true)
+    })
+
+    await testAsync("embedding worker preserves message-key updates, cache splitting, and batches", async () => {
+        resetFixture()
+        const messages = Array.from({ length: 25 }, (_, index) => `Embedding batch ${index}`)
+        const insert = db.knowledgeDB.prepare("INSERT INTO knowledge(message, reply, vector, embedding) VALUES(?, ?, '{}', NULL)")
+        for (const message of messages) insert.run(message, `${message} reply`)
+        knowledge.refreshKnowledgeCache()
+        state.embedReady = true
+        state.embedReadyPromise = Promise.resolve(true)
+        const cached = Float32Array.from([0.75, 0.25, 0.5])
+        getCachedEmbeddingImpl = message => message === messages[0] ? cached : null
+        const modelCalls = []
+        const cacheWrites = []
+        let active = 0
+        let maxActive = 0
+        embeddingImpl = async message => {
+            modelCalls.push(message)
+            active++
+            maxActive = Math.max(maxActive, active)
+            await new Promise(resolve => setTimeout(resolve, 0))
+            active--
+            return Float32Array.from([0.5, 0.25, 0.75])
+        }
+        setCachedEmbeddingImpl = message => { cacheWrites.push(message) }
+        await knowledge.computeEmbeddingsFor(messages)
+        const rows = db.knowledgeDB.prepare("SELECT message, embedding FROM knowledge").all()
+        assert.equal(rows.length, 25)
+        assert.equal(rows.every(row => row.embedding !== null), true)
+        assert.equal(modelCalls.length, 24)
+        assert.equal(modelCalls[0], messages[1])
+        assert.equal(modelCalls[modelCalls.length - 1], messages[24])
+        assert.equal(maxActive <= 10, true)
+        assert.equal(cacheWrites.length, 24)
+        assert.equal(cacheWrites.includes(messages[0]), false)
+        assert.equal(state.knowledgeCache.every(row => row.embedding !== null), true)
+    })
+
+    await testAsync("embedding worker preserves ID-key updates", async () => {
+        resetFixture()
+        const insert = db.knowledgeDB.prepare("INSERT INTO knowledge(message, reply, vector, embedding) VALUES(?, ?, '{}', ?)")
+        insert.run("ID key alpha", "alpha reply", null)
+        insert.run("ID key beta", "beta reply", null)
+        const retainedEmbedding = Buffer.from([9, 8, 7])
+        insert.run("ID key already filled", "filled reply", retainedEmbedding)
+        knowledge.refreshKnowledgeCache()
+        const missingIds = db.knowledgeDB.prepare("SELECT id FROM knowledge WHERE embedding IS NULL ORDER BY id").all().map(row => row.id)
+        state.embedReady = true
+        state.embedReadyPromise = Promise.resolve(true)
+        getCachedEmbeddingImpl = () => Float32Array.from([0.5, 0.5, 0.5])
+        embeddingImpl = async () => { throw new Error("cache-hit rows must not call the model") }
+        const originalPrepare = db.knowledgeDB.prepare
+        const updateKeys = []
+        db.knowledgeDB.prepare = function (sql, ...args) {
+            const statement = originalPrepare.call(db.knowledgeDB, sql, ...args)
+            if (String(sql) === "UPDATE knowledge SET embedding = ? WHERE id = ?") {
+                const originalRun = statement.run
+                statement.run = function (...runArgs) {
+                    updateKeys.push(runArgs[1])
+                    return originalRun.apply(statement, runArgs)
+                }
+            }
+            return statement
+        }
+        try {
+            await knowledge.computeAllMissingEmbeddings()
+        } finally {
+            db.knowledgeDB.prepare = originalPrepare
+        }
+        assert.deepEqual(updateKeys.slice().sort((a, b) => a - b), missingIds)
+        assert.equal(db.knowledgeDB.prepare("SELECT COUNT(*) AS c FROM knowledge WHERE embedding IS NULL").get().c, 0)
+        assert.equal(db.knowledgeDB.prepare("SELECT embedding FROM knowledge WHERE message = 'ID key already filled'").get().embedding.equals(retainedEmbedding), true)
+    })
+
+    await testAsync("embedding worker preserves the two different empty-input behaviors", async () => {
+        resetFixture()
+        state.embedReady = true
+        state.embedReadyPromise = Promise.resolve(true)
+        const logs = []
+        const originalLog = console.log
+        console.log = (...args) => logs.push(args.join(" "))
+        try {
+            await knowledge.computeAllMissingEmbeddings()
+            await knowledge.computeEmbeddingsFor([])
+        } finally {
+            console.log = originalLog
+        }
+        assert.equal(logs.some(line => line.includes("missing embeddings")), false)
+        assert.equal(logs.some(line => line.includes("0 entries")), true)
+        assert.equal(logs.includes("✅ Embeddings done."), true)
+    })
+
+    await testAsync("embedding worker preserves each public function's DB-error labels", async () => {
+        resetFixture()
+        db.knowledgeDB.prepare("INSERT INTO knowledge(message, reply, vector, embedding) VALUES('Label probe', 'reply', '{}', NULL)").run()
+        state.embedReady = true
+        state.embedReadyPromise = Promise.resolve(true)
+        getCachedEmbeddingImpl = () => Float32Array.from([0.5, 0.25, 0.75])
+        const originalPrepare = db.knowledgeDB.prepare
+        db.knowledgeDB.prepare = function (sql, ...args) {
+            const statement = originalPrepare.call(db.knowledgeDB, sql, ...args)
+            if (String(sql).startsWith("UPDATE knowledge SET embedding = ? WHERE")) {
+                statement.run = () => { throw new Error("synthetic embedding update failure") }
+            }
+            return statement
+        }
+        try {
+            await knowledge.computeEmbeddingsFor(["Label probe"])
+            await knowledge.computeAllMissingEmbeddings()
+        } finally {
+            db.knowledgeDB.prepare = originalPrepare
+        }
+        const errorText = fs.readFileSync(config.PATHS.LOG_ERRORS, "utf8")
+        assert.equal(errorText.includes("knowledge.computeEmbeddingsFor"), true)
+        assert.equal(errorText.includes("knowledge.computeAllMissingEmbeddings"), true)
+        assert.equal(errorText.includes("cached-embedding DB update failed"), true)
     })
 }
 

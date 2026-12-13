@@ -81,6 +81,18 @@ export function mergeStableRows(snapshot, current, { limit = 500, oldestFirst = 
   return oldestFirst ? merged.slice(-cap) : merged.slice(0, cap)
 }
 
+export function observeHealth(health, observedAtMs) {
+  return { ...health, observed_at_ms: Number(observedAtMs) }
+}
+
+export function getDisplayedUptimeSeconds(health, nowMs) {
+  const base = Math.max(0, Number(health?.uptime_s) || 0)
+  const observedAt = Number(health?.observed_at_ms)
+  const now = Number(nowMs)
+  if (!Number.isFinite(observedAt) || !Number.isFinite(now)) return Math.floor(base)
+  return Math.floor(base + Math.max(0, now - observedAt) / 1000)
+}
+
 export function createArrivalTracker() {
   let active = false
   let pending = new Map()
@@ -105,11 +117,29 @@ export function createArrivalTracker() {
   }
 }
 
-export function reconcileConversationHistory(snapshot, arrivals = [], { limit = 200 } = {}) {
+export function createHistoryArrivalTracker(seed = []) {
+  const tracker = createArrivalTracker()
+  tracker.begin()
+  for (const row of seed) tracker.add(row)
+  return {
+    add: tracker.add,
+    cancel: tracker.cancel,
+    // Apply only the final history-tail cap. An intermediate merge cap can
+    // discard the newest arrival or reorder the pre-request journal.
+    finish: () => tracker.finish([], { limit: Number.MAX_SAFE_INTEGER, oldestFirst: true }),
+  }
+}
+
+export function reconcileConversationHistory(snapshot, arrivals = [], { limit = 200, currentMessageCount = null } = {}) {
   const diskMessages = Array.isArray(snapshot?.messages) ? snapshot.messages : []
-  const diskIds = new Set(diskMessages.map((row) => row.id))
-  const newArrivals = arrivals.filter((row) => row?.id && !diskIds.has(row.id))
-  const latest = arrivals.at(-1)
+  const seenIds = new Set(diskMessages.map((row) => row.id))
+  const newArrivals = []
+  for (const row of arrivals) {
+    if (!row?.id || seenIds.has(row.id)) continue
+    seenIds.add(row.id)
+    newArrivals.push(row)
+  }
+  const latest = newArrivals.at(-1)
   const shell = latest && Number(latest.timestamp || 0) >= Number(snapshot?.timestamp || 0)
     ? {
       ...snapshot,
@@ -120,10 +150,16 @@ export function reconcileConversationHistory(snapshot, arrivals = [], { limit = 
       direction: latest.direction || snapshot.direction,
     }
     : snapshot
+  const snapshotCount = Math.max(0, Number(snapshot?.messageCount ?? diskMessages.length) || 0)
+  // The live row has already counted its journal arrivals. Its count and the
+  // database total can both be newer than the bounded message tail.
+  const messageCount = Number.isFinite(currentMessageCount)
+    ? Math.max(snapshotCount, Math.max(0, currentMessageCount))
+    : snapshotCount + newArrivals.length
   return {
     ...shell,
-    messageCount: Math.max(0, Number(snapshot?.messageCount ?? diskMessages.length) || 0) + newArrivals.length,
-    messages: mergeStableRows(diskMessages, arrivals, { limit, oldestFirst: true }),
+    messageCount,
+    messages: mergeStableRows(diskMessages, newArrivals, { limit, oldestFirst: true }),
   }
 }
 
@@ -166,14 +202,18 @@ export function classifyReviewResults(payload) {
   }
 }
 
+export function formatReviewRemaining(payload) {
+  return payload?.remaining_error ? 'review count unavailable' : `${Number(payload?.remaining || 0)} remaining`
+}
+
 export function formatReviewResults(payload, action) {
   const results = Array.isArray(payload?.results) ? payload.results : []
   const { successful, partial } = classifyReviewResults(payload)
   const committed = Number(payload?.committed ?? (successful.length + partial.length))
-  const remaining = Number(payload?.remaining || 0)
+  const remaining = formatReviewRemaining(payload)
   const summary = partial.length
-    ? `${committed} committed (${successful.length} fully ${action === 'approve' ? 'approved' : 'rejected'}, ${partial.length} PARTIAL) · ${remaining} remaining`
-    : `${successful.length} of ${results.length} succeeded · ${remaining} remaining`
+    ? `${committed} committed (${successful.length} fully ${action === 'approve' ? 'approved' : 'rejected'}, ${partial.length} PARTIAL) · ${remaining}`
+    : `${successful.length} of ${results.length} succeeded · ${remaining}`
   const lines = results.map((row) => {
     if (row.ok) return `#${row.id} ${action === 'approve' ? 'approved' : 'rejected'}`
     if (row.committed) return `#${row.id} PARTIAL COMMIT: committed; queue deletion failed (${String(row.reason || 'committed_delete_failed')}). Do not approve again.`

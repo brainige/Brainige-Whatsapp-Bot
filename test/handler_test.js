@@ -232,6 +232,112 @@ async function main() {
     console.log = origLog
     check("repeat pings don't spam the log (state-change only)", afterSecond === afterFirst)
 
+    // ── P2 F-23: replayed event failures stay inside a safe dispatcher ──
+    console.log("── F-23 message dispatch contains sync and async failures ──")
+    check("safe message dispatcher is exposed", typeof handler.dispatchMessage === "function")
+    if (typeof handler.dispatchMessage === "function") {
+        const f23ErrorsExisted = fs.existsSync(PATHS.LOG_ERRORS)
+        const f23ErrorsBefore = f23ErrorsExisted ? fs.readFileSync(PATHS.LOG_ERRORS, "utf8") : ""
+        try {
+            const syncResult = await handler.dispatchMessage({}, () => { throw new Error("F23 synchronous replay") })
+            const asyncResult = await handler.dispatchMessage({}, async () => { throw new Error("F23 asynchronous replay") })
+            const f23Errors = fs.readFileSync(PATHS.LOG_ERRORS, "utf8").slice(f23ErrorsBefore.length)
+            check("sync and async event failures resolve false and reach the persistent log",
+                syncResult === false && asyncResult === false &&
+                f23Errors.includes("F23 synchronous replay") && f23Errors.includes("F23 asynchronous replay"))
+            const normalResult = await handler.dispatchMessage({}, () => "normal-delivery")
+            check("the dispatcher preserves a normal handler result", normalResult === "normal-delivery")
+        } finally {
+            try {
+                if (f23ErrorsExisted) fs.writeFileSync(PATHS.LOG_ERRORS, f23ErrorsBefore)
+                else if (fs.existsSync(PATHS.LOG_ERRORS)) fs.removeSync(PATHS.LOG_ERRORS)
+            } catch { }
+        }
+    }
+
+    // ── redundant-code cleanup behavior guards ──
+    console.log("── redundant-code cleanup behavior guards ──")
+    const decisionUser = "cleanup-decision@c.us"
+    const greetingIntent = { intent: "greeting", confidence: "high", intentWeight: 0.88 }
+    const emptyMatch = { hybridScore: 0, reply: null }
+    state.convoMemory.set(decisionUser, { messages: [], profile: null, lastActivity: 0 })
+    check("a high-confidence greeting without context keeps its quick reply",
+        handler.decide("hello", decisionUser, greetingIntent, emptyMatch, false, { hit: false }, false).action === handler.DECISION.REPLY_QUICK)
+    state.convoMemory.set(decisionUser, { messages: ["hello", "there"], profile: null, lastActivity: Date.now() })
+    check("the same greeting with active context still skips the quick reply",
+        handler.decide("hello", decisionUser, greetingIntent, emptyMatch, false, { hit: false }, false).action !== handler.DECISION.REPLY_QUICK)
+    state.convoMemory.delete(decisionUser)
+
+    const boundaryUrls = security.extractURLs("rabbit.ly/path not-bit.ly/path bit.ly.evil.example/path bit.ly/x")
+    check("URL cleanup keeps complete host boundaries",
+        boundaryUrls.length === 3 && ["https://bit.ly/x", "https://rabbit.ly/path", "https://not-bit.ly/path"].every(url => boundaryUrls.includes(url)) &&
+        !boundaryUrls.some(url => url.includes("evil.example")))
+    const dedupedUrls = security.extractURLs("https://EXAMPLE.com/a https://example.com/a https://example.com/A")
+    check("URL cleanup preserves hostname-only deduplication and path case",
+        dedupedUrls.length === 2 && dedupedUrls[0] === "https://EXAMPLE.com/a" && dedupedUrls[1] === "https://example.com/A")
+    check("URL stripping preserves non-link text and replacement spacing",
+        security.stripURLs("Price 500; https://example.com/a.") === "Price 500;  ")
+    check("e-mail masking still prevents a false URL extraction",
+        security.extractURLs("mail a@b.com only").length === 0 && security.stripURLs("mail a@b.com only") === "mail   only")
+    const beyondScanBudget = "x".repeat(4000) + " https://example.com"
+    check("the 4000-character scan budget stays identical for extraction and stripping",
+        security.extractURLs(beyondScanBudget).length === 0 && security.stripURLs(beyondScanBudget) === "x".repeat(4000))
+
+    // ── P1 F-14: an early failure must not suppress redelivery ──
+    console.log("── F-14 failed handling releases the ID for redelivery ──")
+    const retryId = `TEST_F14_${process.pid}`
+    const retryReplies = []
+    const retryMessage = {
+        id: { _serialized: retryId }, body: "thank you https://example.com", fromMe: false, from: TEST_USER,
+        hasMedia: false, type: "chat", hasQuotedMsg: false,
+        reply: async text => { retryReplies.push(text); return { id: { _serialized: retryId + "_SENT" } } },
+        getChat: async () => ({ name: null }), getQuotedMessage: async () => null
+    }
+    const tracking = require("../src/tracking")
+    const convoDB = require("../src/db").convoDB
+    const f14FirstConvoId = convoDB.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM conversations").get().id
+    const f14ChatLog = path.join(PATHS.LOG_CHATS, "0000000000.txt")
+    const f14ChatLogBefore = fs.existsSync(f14ChatLog) ? fs.readFileSync(f14ChatLog, "utf8") : null
+    const errorsFileExistedBeforeF14 = fs.existsSync(PATHS.LOG_ERRORS)
+    const errorsBeforeF14 = errorsFileExistedBeforeF14 ? fs.readFileSync(PATHS.LOG_ERRORS, "utf8") : ""
+    let firstF14Attempt = true
+    detailedUrlVerdict = async () => {
+        if (firstF14Attempt) {
+            firstF14Attempt = false
+            throw new Error("F14 synthetic interruption")
+        }
+        return { allow: true, verdict: "safe", reason: "virustotal" }
+    }
+    sendGuard.guardCustomerReply = (chatId, text, run) => run()
+    try {
+        await handler.onMessage(retryMessage)
+        check("early failure releases the in-memory processed ID", !state.processed.has(retryId))
+        await new Promise(resolve => setTimeout(resolve, 150)) // let the legacy async append reach disk
+        tracking._resetProcessedForTests()
+        tracking.loadProcessedIds()
+        check("failed ID remains retryable after a restart", !state.processed.has(retryId))
+        await handler.onMessage(retryMessage)
+        check("the same message succeeds on redelivery", retryReplies.length === 1)
+        await handler.onMessage(retryMessage)
+        check("a successful redelivery still suppresses duplicate replies", retryReplies.length === 1)
+        await new Promise(resolve => setTimeout(resolve, 100)) // drain the successful ID append before restore
+        const f14Errors = fs.readFileSync(PATHS.LOG_ERRORS, "utf8").slice(errorsBeforeF14.length)
+        check("handler failure reaches the persistent error log",
+            f14Errors.includes("handler.onMessage") && f14Errors.includes("F14 synthetic interruption"))
+    } finally {
+        sendGuard.guardCustomerReply = originalGuardCustomerReply
+        detailedUrlVerdict = async () => ({ allow: true, verdict: "safe", reason: "virustotal" })
+        try { convoDB.prepare("DELETE FROM conversations WHERE id > ? AND user = ?").run(f14FirstConvoId, TEST_USER) } catch { }
+        try {
+            if (f14ChatLogBefore === null) fs.removeSync(f14ChatLog)
+            else fs.writeFileSync(f14ChatLog, f14ChatLogBefore)
+        } catch { }
+        try {
+            if (errorsFileExistedBeforeF14) fs.writeFileSync(PATHS.LOG_ERRORS, errorsBeforeF14)
+            else if (fs.existsSync(PATHS.LOG_ERRORS)) fs.removeSync(PATHS.LOG_ERRORS)
+        } catch { }
+    }
+
     // ── cleanup: restore project files ──
     console.log("── cleanup ──")
     state.settings.digestState = digestBefore

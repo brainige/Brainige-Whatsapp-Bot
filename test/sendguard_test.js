@@ -191,29 +191,27 @@ async function main() {
     console.log("\n── #12: notification batching ──")
     const notices = []
     state.adminClient = { getChatById: async () => ({ sendMessage: async (t) => { notices.push(t); return {} } }) }
-    notify.notifyAdminBatched("Media needs you", "media from 111")
-    notify.notifyAdminBatched("Media needs you", "media from 222")
-    notify.notifyAdminBatched("Media needs you", "media from 333")
+    notify.notifyAdminBatched("Media batch TESTH", "media from 111")
+    notify.notifyAdminBatched("Media batch TESTH", "media from 222")
+    notify.notifyAdminBatched("Media batch TESTH", "media from 333")
     await sleep(30)
     check("3 batched notices → ZERO immediate messages", notices.length === 0)
-    notify.flushPending()
-    await sleep(30)
-    check("flush coalesces into ONE summary", notices.length === 1)
-    const mediaSummary = notices.find(n => n.includes("Media needs you"))
+    await notify.flushPending()
+    check("flush coalesces into ONE summary for this category", notices.filter(n => n.includes("Media batch TESTH")).length === 1)
+    const mediaSummary = notices.find(n => n.includes("Media batch TESTH"))
     check("summary includes all 3 synthetic media lines", !!mediaSummary &&
         mediaSummary.includes("media from 111") && mediaSummary.includes("media from 222") && mediaSummary.includes("media from 333"))
-    notify.notifyAdmin("immediate safety notice TESTH")
-    await sleep(30)
-    check("immediate notices still go out at once", notices.length === 2 && notices[1].includes("immediate safety notice"))
+    const immediateNoticesBefore = notices.length
+    await notify.notifyAdmin("immediate safety notice TESTH")
+    check("immediate notices still go out at once", notices.length === immediateNoticesBefore + 1 && notices[notices.length - 1].includes("immediate safety notice"))
     // a FAILED batch flush keeps its lines for the next attempt
+    const failedFlushNoticesBefore = notices.length
     state.adminClient = { getChatById: () => { throw new Error("sync setup failure") } }   // synchronous setup failure
     notify.notifyAdminBatched("Retry cat", "line that will fail first")
-    notify.flushPending()
-    await sleep(30)
-    check("failed flush keeps the lines (nothing lost)", notices.length === 2)
+    await notify.flushPending()
+    check("failed flush keeps the lines (nothing lost)", notices.length === failedFlushNoticesBefore)
     state.adminClient = { getChatById: async () => ({ sendMessage: async (t) => { notices.push(t); return {} } }) }
-    notify.flushPending()
-    await sleep(30)
+    await notify.flushPending()
     check("kept lines go out on the next flush", notices.some(n => n.includes("Retry cat")))
 
     /* ═══════════ P1 F-09: durable, truthful notification delivery ═══════════ */
@@ -436,6 +434,38 @@ async function main() {
     await sleep(80)
     check("the real handler counts one final send failure", (state.settings.digestState.totals.sendFailed || 0) === sendFailedBefore + 1)
     check("the digest reports send failures separately from rate drops", digest.buildDigestText().includes("send failures"))
+
+    /* ═══════════ P1 F-16: bounded queue + O(1) accounting ═══════════ */
+    console.log("\n── bounded reply queue and accounting ──")
+    sendGuard.initDropLogger(e => dropEvents.push(e))
+    sendGuard._resetForTests()
+    sendGuard.init({ gapMinMs: 1, gapMaxMs: 2, hourlyCap: 1, capWindowMs: 1000, queueMaxAgeMs: 60000, queueMaxTasks: 2, queueMaxBytes: 10000 })
+    dropEvents.length = 0
+    sendGuard.guardCustomerReply(TEST_USER, "fill cap before queue limit TESTH", async () => { })
+    sendGuard.guardCustomerReply(TEST_USER, "first queued reply TESTH", async () => { })
+    sendGuard.guardCustomerReply(TEST_USER, "second queued reply TESTH", async () => { })
+    const fullResult = sendGuard.guardCustomerReply(TEST_USER, "new reply over queue limit TESTH", async () => { })
+    check("a full task queue rejects only the new reply", fullResult.reason === "queue_full" && sendGuard.pendingCount() === 2)
+    check("queue-full admission is reported distinctly", dropEvents.some(evt => evt.reason === "queue_full"))
+
+    sendGuard._resetForTests()
+    sendGuard.init({ gapMinMs: 1, gapMaxMs: 2, hourlyCap: 1, capWindowMs: 1000, queueMaxAgeMs: 60000, queueMaxTasks: 100, queueMaxBytes: 120 })
+    sendGuard.guardCustomerReply(TEST_USER, "fill cap before byte limit TESTH", async () => { })
+    sendGuard.guardCustomerReply(TEST_USER, "x".repeat(80), async () => { })
+    const byteResult = sendGuard.guardCustomerReply(TEST_USER, "y".repeat(80), async () => { })
+    check("the byte cap rejects the reply that would cross it", byteResult.reason === "queue_full" && sendGuard.pendingCount() === 1)
+
+    sendGuard._resetForTests()
+    sendGuard.init({ gapMinMs: 1, gapMaxMs: 2, hourlyCap: 1, capWindowMs: 25, queueMaxAgeMs: 60000, queueMaxTasks: 100, queueMaxBytes: 10000 })
+    for (let i = 0; i < 40; i++) sendGuard.guardCustomerReply(TEST_USER, `bounded drain ${i}`, async () => { })
+    await sleep(1200)
+    for (let i = 0; i < 40 && sendGuard.pendingCount() > 0; i++) {
+        await sendGuard.pump()
+        if (sendGuard.pendingCount() > 0) await sleep(30)
+    }
+    const queueStats = typeof sendGuard._queueStatsForTests === "function" ? sendGuard._queueStatsForTests() : null
+    check("draining clears duplicate counts and compacts queue storage",
+        queueStats && queueStats.count === 0 && queueStats.duplicateKeys === 0 && queueStats.backingLength < 40)
 
     /* ═══════════ cleanup: leave the project pristine ═══════════ */
     console.log("\n── cleanup ──")

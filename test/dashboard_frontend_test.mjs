@@ -881,6 +881,17 @@ test('review result formatting preserves every per-ID outcome including conflict
   assert.match(text, /2.*remaining/i)
 })
 
+test('F-15 review storage failures never render as zero remaining', () => {
+  const text = liveLogic.formatReviewResults({
+    committed: 1, remaining: null, remaining_error: 'review_store_unavailable',
+    results: [{ id: 4, ok: true }],
+  }, 'approve')
+  assert.match(text, /unavailable/i)
+  assert.doesNotMatch(text, /0 remaining/i)
+  const statusSource = readFileSync(new URL('../src/dashboard/web/src/pages/StatusPage.jsx', import.meta.url), 'utf8')
+  assert.match(statusSource, /review_store_available/)
+})
+
 test('successful API payloads preserve short tokens, tickets and exact user content', async () => {
   const payload = { ok: true, ticket: 'x-ticket', rows: [{ message: 'x marks the exact content', nested: 'xx' }] }
   const api = apiClient.createDashboardApi({ getToken: () => 'x', fetchImpl: async () => jsonResponse(payload) })
@@ -1004,6 +1015,85 @@ test('history reconciliation trusts authoritative messageCount and adds only new
   const cleared = liveLogic.reconcileConversationHistory({ ...snapshot, messageCount: 0, messages: [] }, [])
   assert.equal(cleared.messageCount, 0)
   assert.deepEqual(cleared.messages, [])
+})
+
+test('F-23 history reconciliation dedupes arrivals and never double-counts a live arrival', () => {
+  const snapshot = { id: 'old-chat', messageCount: 43, timestamp: 4, messages: [{ id: 'disk-1', body: 'disk' }] }
+  const duplicate = liveLogic.reconcileConversationHistory(snapshot, [
+    { id: 'live-1', body: 'first', direction: 'them', timestamp: 5 },
+    { id: 'live-1', body: 'duplicate delivery', direction: 'them', timestamp: 5 },
+  ], { limit: 200 })
+  assert.deepEqual(duplicate.messages.map((row) => row.id), ['disk-1', 'live-1'])
+  assert.equal(duplicate.messageCount, 44)
+
+  const alreadyCounted = liveLogic.reconcileConversationHistory(snapshot, [
+    { id: 'live-1', body: 'counted in DB total but absent from tail', direction: 'them', timestamp: 5 },
+  ], { limit: 200, currentMessageCount: 43 })
+  assert.equal(alreadyCounted.messageCount, 43)
+  assert.deepEqual(alreadyCounted.messages.map((row) => row.id), ['disk-1', 'live-1'])
+
+  const fileNewerThanCount = liveLogic.reconcileConversationHistory({
+    ...snapshot,
+    messageCount: 42,
+    messages: [{ id: 'live-1', body: 'file includes the arrival', direction: 'them', timestamp: 5 }],
+  }, [{ id: 'live-1', body: 'duplicate live delivery', direction: 'them', timestamp: 5 }], { currentMessageCount: 43 })
+  assert.equal(fileNewerThanCount.messageCount, 43)
+  assert.deepEqual(fileNewerThanCount.messages.map((row) => row.id), ['live-1'])
+
+  const equalTimestamps = liveLogic.reconcileConversationHistory(snapshot, [
+    { id: 'live-a', body: 'first distinct arrival', direction: 'them', timestamp: 5 },
+    { id: 'live-b', body: 'second distinct arrival', direction: 'bot', timestamp: 5 },
+  ], { limit: 200, currentMessageCount: 45 })
+  assert.deepEqual(equalTimestamps.messages.map((row) => row.id), ['disk-1', 'live-a', 'live-b'])
+  assert.equal(equalTimestamps.messageCount, 45)
+
+  const cappedSnapshot = {
+    ...snapshot,
+    messageCount: 201,
+    messages: Array.from({ length: 200 }, (_, index) => ({ id: `disk-${index}`, body: 'disk' })),
+  }
+  const capped = liveLogic.reconcileConversationHistory(cappedSnapshot, [
+    { id: 'live-counted-outside-tail', body: 'counted outside tail', direction: 'them', timestamp: 5 },
+  ], { limit: 200, currentMessageCount: 201 })
+  assert.equal(capped.messageCount, 201)
+  assert.equal(capped.messages.length, 200)
+  const empty = liveLogic.reconcileConversationHistory({ ...snapshot, messageCount: 0, messages: [] }, [], { currentMessageCount: 0 })
+  assert.equal(empty.messageCount, 0)
+  assert.equal(empty.messages.length, 0)
+})
+
+test('F-23 history tracker preserves exact newest-tail order beyond 200 and 500 arrivals', () => {
+  for (const total of [201, 501, 650]) {
+    const arrivals = Array.from({ length: total }, (_, index) => ({
+      id: `ordered-${index + 1}`,
+      body: `Ordered arrival ${index + 1}`,
+      preview: `Ordered arrival ${index + 1}`,
+      direction: 'them',
+      timestamp: index + 1,
+    }))
+    const preRequestCount = Math.min(250, total)
+    const tracker = liveLogic.createHistoryArrivalTracker(arrivals.slice(preRequestCount - 200, preRequestCount))
+    for (const row of arrivals.slice(preRequestCount)) tracker.add(row)
+    const result = liveLogic.reconcileConversationHistory(
+      { id: 'ordered-chat', messageCount: total, messages: [], timestamp: 0 },
+      tracker.finish(),
+      { limit: 200, currentMessageCount: total },
+    )
+    assert.equal(result.messages.length, 200)
+    assert.deepEqual(result.messages.map((row) => row.id), arrivals.slice(-200).map((row) => row.id))
+    assert.equal(result.messageCount, total)
+    assert.equal(result.preview, `Ordered arrival ${total}`)
+    assert.equal(result.timestamp, total)
+  }
+})
+
+test('F-24 displayed uptime uses a monotonic observation without another health request', () => {
+  const original = { ok: true, service: 'dashboard', uptime_s: 42 }
+  const observed = liveLogic.observeHealth(original, 1000)
+  assert.equal(original.observed_at_ms, undefined)
+  assert.equal(liveLogic.getDisplayedUptimeSeconds(observed, 1000), 42)
+  assert.equal(liveLogic.getDisplayedUptimeSeconds(observed, 6500), 47)
+  assert.equal(liveLogic.getDisplayedUptimeSeconds(observed, 500), 42)
 })
 
 test('API unauthorized callbacks carry the captured auth epoch even when token text is unchanged', async () => {

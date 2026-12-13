@@ -23,7 +23,7 @@ const {
 const {
     restoreConvoMemoryFromDisk, wipeAllLLMContextsOnStartup,
     startConvoMemorySweeper, startLLMCtxSweeper, startFlushTimer,
-    runRetentionSweepNow, startRetentionSweeper
+    runRetentionSweepNow, startRetentionSweeper, flushPersistentMemory
 } = require("./src/memory")
 const { startBotTextSweeper, loadProcessedIds, flushProcessedIdsSync } = require("./src/tracking")
 const { startDigestTimer, buildDigestText } = require("./src/digest")
@@ -32,7 +32,7 @@ const { notifyAdmin, notifyAdminBatched, flushPending: flushPendingNotices, star
 const sendGuard = require("./src/sendGuard")
 const { logError, logAdminActivity, setDashboardSecretProvider } = require("./src/logging")
 const dashboardModule = require("./src/dashboard")
-const { onMessage } = require("./src/handler")
+const { dispatchMessage } = require("./src/handler")
 const admin = require("./src/admin")
 const reconnect = require("./src/reconnect")
 
@@ -60,6 +60,8 @@ const dashboard = dashboardModule.init({
         rejectRowById: admin.rejectRowById,
         reviewDelete: db.reviewDelete,
         reviewQueueCount: db.reviewQueueCount,
+        reviewDeleteResult: db.reviewDeleteResult,
+        reviewQueueCountResult: db.reviewQueueCountResult,
         buildDigestText,
         topMisses: require("./src/misses").topMisses,
         logAdminActivity
@@ -74,6 +76,9 @@ admin.init({
     reviewNext: db.reviewNext,
     reviewQueueCount: db.reviewQueueCount,
     reviewDelete: db.reviewDelete,
+    reviewNextResult: db.reviewNextResult,
+    reviewQueueCountResult: db.reviewQueueCountResult,
+    reviewDeleteResult: db.reviewDeleteResult,
     learn, commitKnowledge, commitKnowledgeResult,
     buildDigestText,
     saveKnowledgeJSON, knowledgeBytes, restoreKnowledgeBytes, serializeKnowledgeJSON,
@@ -114,7 +119,7 @@ function createAndBindClient() {
     })
     state.adminClient = client
 
-    client.on("qr", qr => {
+    reconnect.bindClientListener(client, "qr", qr => {
         console.log("\n📱 Scan QR code to connect:\n")
         qrcode.generate(qr, { small: true })
         // Any QR means a human is being asked to scan. Pause the watchdog on
@@ -125,7 +130,7 @@ function createAndBindClient() {
         }
     })
 
-    client.on("ready", async () => {
+    reconnect.bindClientListener(client, "ready", async () => {
         state.hasEverReady = true
         reconnect.onReady()   // clear the in-flight guard, reset retries, disarm the watchdog
 
@@ -150,8 +155,14 @@ function createAndBindClient() {
             if (flushed.pending > 0) logAdminActivity(`[NOTIFY-READY] ${flushed.pending} alert(s) remain pending after the ready flush`)
         } catch (e) { logError("client.ready", "pending-notification flush failed", e, { quiet: true }) }
 
-        if (db.reviewQueueCount() > 0) {
-            notifyAdmin(`📋 ${db.reviewQueueCount()} entr${db.reviewQueueCount() === 1 ? "y" : "ies"} waiting for review — use !review`)
+        const reviewStatus = db.reviewQueueCountResult()
+        if (!reviewStatus.ok) {
+            notifyAdmin("🚨 Review queue storage is unavailable. Pending review counts are unknown; check logs/errors.txt.")
+        } else {
+            const pendingReviewCount = reviewStatus.value
+            if (pendingReviewCount > 0) {
+                notifyAdmin(`📋 ${pendingReviewCount} entr${pendingReviewCount === 1 ? "y" : "ies"} waiting for review — use !review`)
+            }
         }
 
         // Deliver any pre-ready protection notices (e.g. "knowledge.json was corrupt → restored")
@@ -168,13 +179,13 @@ function createAndBindClient() {
         })
     })
 
-    client.on("auth_failure", () => {
+    reconnect.bindClientListener(client, "auth_failure", () => {
         console.error("❌ Auth failed. Delete .wwebjs_auth and retry.")
         notifyAdmin("❌ WhatsApp auth failed — delete the .wwebjs_auth folder and restart the bot.")
         reconnect.giveUp("auth_failure")   // no reconnect ladder on a dead session
     })
 
-    client.on("disconnected", reason => {
+    reconnect.bindClientListener(client, "disconnected", reason => {
         console.log(`🔌 Disconnected: ${reason}`)
         if (!state.hasEverReady) {
             // A disconnect before the first 'ready' is a failed STARTUP, not a
@@ -186,7 +197,7 @@ function createAndBindClient() {
         reconnect.onDisconnected(String(reason), client)
     })
 
-    client.on("message_create", onMessage)
+    reconnect.bindClientListener(client, "message_create", dispatchMessage)
     return client
 }
 
@@ -235,8 +246,10 @@ async function shutdown(signal) {
     console.log(`\n👋 ${signal} received — shutting down gracefully...`)
 
     try { saveJSON(PATHS.SETTINGS, state.settings) } catch (e) { logError("shutdown", "settings flush failed", e, { quiet: true }) }
-    try { saveJSON(PATHS.MEMORY, state.persistentMemory) } catch (e) { logError("shutdown", "chat_memory flush failed", e, { quiet: true }) }
-    state.memoryDirty = false
+    try {
+        const saved = await flushPersistentMemory({ force: true })
+        if (!saved) logError("shutdown", "chat_memory flush failed", null, { quiet: true })
+    } catch (e) { logError("shutdown", "chat_memory flush failed", e, { quiet: true }) }
     try { flushProcessedIdsSync() } catch (e) { logError("shutdown", "processed-IDs flush failed", e, { quiet: true }) }
     // Await pending notifications and active sends, but never let a hung
     // WhatsApp promise hold shutdown open indefinitely.
@@ -260,7 +273,9 @@ async function shutdown(signal) {
     const unsentReplies = sendGuard.shutdownReport()
     if (unsentReplies) console.log(`⚠️  ${unsentReplies}`)
 
-    try { if (state.adminClient) await state.adminClient.destroy() } catch (e) { logError("shutdown", "client destroy failed", e, { quiet: true }) }
+    try { if (state.adminClient) await state.adminClient.destroy() }
+    catch (e) { logError("shutdown", "client destroy failed", e, { quiet: true }) }
+    finally { reconnect.detachClientListeners(state.adminClient) }
     /* The dashboard stops BEFORE the databases close — its (future) data
        routes read them, and a short grace period lets in-flight requests
        finish before any straggler socket is forced shut. */

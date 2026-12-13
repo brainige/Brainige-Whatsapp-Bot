@@ -16,6 +16,10 @@ const LLM_URL     = process.env.LLM_URL || "http://127.0.0.1:1234/v1/chat/comple
 const LLM_MODEL   = process.env.LLM_MODEL || "Qwen3-1.7B-Instruct"
 const LLM_MAX_TOKENS = 150
 const LLM_TIMEOUT    = 8000
+const LLM_HISTORY_MAX_TURNS = 20
+const LLM_HISTORY_MAX_CHARS = 32000
+const LLM_HISTORY_MAX_TURN_CHARS = 4000
+const LLM_HISTORY_READ_BYTES = 64 * 1024
 
 /* ── Web dashboard (Phase 0) ──
    The local-only dashboard is a passenger inside this process — it
@@ -23,7 +27,12 @@ const LLM_TIMEOUT    = 8000
    means the dashboard NEVER opens its port (fail-closed, loud log).
    Neither value is ever printed, logged to a response, or sent off-PC. */
 const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || ""
-const DASHBOARD_PORT  = Number(process.env.DASHBOARD_PORT) || 7800
+// Only an unset/empty value selects the default. The dashboard's existing
+// validator rejects NaN, zero, negative, fractional, and out-of-range ports.
+const rawDashboardPort = process.env.DASHBOARD_PORT
+const DASHBOARD_PORT = rawDashboardPort == null || rawDashboardPort.trim() === ""
+    ? 7800
+    : Number(rawDashboardPort)
 
 const CONVO_TTL      = 600000
 const TOPIC_SHIFT_TTL = 45000
@@ -60,6 +69,7 @@ const READY_WATCHDOG_MS             = 90000 // no 'ready' within this after a re
 const KB_FULL_SCAN_MAX  = 400               // ≤ this many entries → EVERY entry gets the full hybrid scan (the original full-scan behavior)
 const KB_CANDIDATE_POOL = 200               // bigger brain → meaning-math runs only on the top N word-index candidates
 const MEDIA_MAX_BYTES   = 20 * 1024 * 1024  // media over 20MB is logged but never downloaded/saved
+const MEDIA_FILES_PER_CHAT_MAX = 400        // admission is reserved before download
 const EMBED_CACHE_MAX   = 25000            // embedding-CACHE cap (~38MB worst case). knowledge.json itself is NEVER capped.
 /* ── Identity ──
    BRAND_NAME is the product name (terminal banner, !help, digest header).
@@ -106,6 +116,8 @@ const SEND_MIN_GAP_MS_MAX     = 6000     // top of the jitter range
 const SEND_HOURLY_CAP         = 25       // bot replies per rolling window (WhatsApp flags >30/hour)
 const SEND_CAP_WINDOW_MS      = 3600000  // the rolling window for the hourly cap
 const SEND_QUEUE_MAX_AGE_MS   = 600000   // a queued reply older than this is dropped + logged (owner choice 2026-10-23)
+const SEND_QUEUE_MAX_TASKS    = 100      // preserve accepted replies; reject the new reply when full
+const SEND_QUEUE_MAX_BYTES    = 2 * 1024 * 1024
 const IDENTICAL_TEXT_HOUR_CAP = 4        // same text to the same chat per window (WhatsApp flags >5-15 identical/hour)
 const NOTIFY_BATCH_MS         = 300000   // low-priority admin notices coalesce into one summary
 const NOTIFY_BATCH_MAX_LINES  = 8        // max lines per summary before "+N more"
@@ -285,15 +297,21 @@ function saveJSON(filePath, data) { return saveJSONResult(filePath, data).ok }
 function saveSettingsResult() { return saveJSONResult(PATHS.SETTINGS, state.settings) }
 function saveSettings() { return saveSettingsResult().ok }
 
-/* Async atomic write for the 30s flush timer — never blocks the event
-   loop while a message is being answered. Same tmp+rename safety as saveJSON. */
+/* Async atomic write for the 30s flush timer. Each operation has a unique
+   temp name; JSON serialization itself remains synchronous and bounded by
+   the memory-store size, while file waits yield to the event loop. */
+let asyncJsonWriteSequence = 0
 async function saveJSONAsync(filePath, data) {
-    if (BAKED_STATE_FILES.has(filePath) && fs.existsSync(filePath)) {
-        try { await fs.promises.copyFile(filePath, filePath + ".bak") } catch (e) { logErrorSafe("config.saveJSONAsync", `${path.basename(filePath)} .bak copy failed`, e, { quiet: true }) }
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.${++asyncJsonWriteSequence}.tmp`
+    try {
+        if (BAKED_STATE_FILES.has(filePath) && fs.existsSync(filePath)) {
+            try { await fs.promises.copyFile(filePath, filePath + ".bak") } catch (e) { logErrorSafe("config.saveJSONAsync", `${path.basename(filePath)} .bak copy failed`, e, { quiet: true }) }
+        }
+        await fs.promises.writeFile(tmp, JSON.stringify(data, null, 2))
+        await fs.promises.rename(tmp, filePath)
+    } finally {
+        try { await fs.promises.unlink(tmp) } catch { }
     }
-    const tmp = filePath + ".tmp"
-    await fs.promises.writeFile(tmp, JSON.stringify(data, null, 2))
-    await fs.promises.rename(tmp, filePath)
 }
 
 /* ── filesystem setup ── */
@@ -537,6 +555,7 @@ _configFullyLoaded = true
 
 module.exports = {
     VERSION, ADMIN, VT_API_KEY, LLM_URL, LLM_MODEL, LLM_MAX_TOKENS, LLM_TIMEOUT,
+    LLM_HISTORY_MAX_TURNS, LLM_HISTORY_MAX_CHARS, LLM_HISTORY_MAX_TURN_CHARS, LLM_HISTORY_READ_BYTES,
     DASHBOARD_TOKEN, DASHBOARD_PORT,
     CONVO_TTL, TOPIC_SHIFT_TTL, LAST_MSG_TTL,
     GROUP_CONFIDENCE_THRESHOLD, THRESHOLD_HIGH, THRESHOLD_MEDIUM,
@@ -546,13 +565,13 @@ module.exports = {
     FLUSH_INTERVAL_MS, PROCESSED_ID_MAX_AGE_MS, PROCESSED_ID_HARD_CAP, PROCESSED_ID_COMPACT_AT,
     RECONNECT_MAX_RETRIES, RECONNECT_BASE_DELAY_MS, DESTROY_TIMEOUT_MS, READY_WATCHDOG_MS,
     BRAND_NAME, OWNER_DISPLAY, OWNER_DISPLAY_BN, OWNER_DISPLAY_HI, PAUSE_NAMES,
-    KB_FULL_SCAN_MAX, KB_CANDIDATE_POOL, MEDIA_MAX_BYTES, EMBED_CACHE_MAX, LLM_DONT_KNOW, LLM_DONT_KNOW_BN, LLM_DONT_KNOW_HI,
+    KB_FULL_SCAN_MAX, KB_CANDIDATE_POOL, MEDIA_MAX_BYTES, MEDIA_FILES_PER_CHAT_MAX, EMBED_CACHE_MAX, LLM_DONT_KNOW, LLM_DONT_KNOW_BN, LLM_DONT_KNOW_HI,
     SEARCH_LEX_COSINE_WEIGHT, SEARCH_LEX_JACCARD_WEIGHT, SEARCH_LEN_NORM_BASE, SEARCH_LEN_NORM_RATIO,
     SEARCH_HYBRID_SEM_WEIGHT, SEARCH_HYBRID_LEX_WEIGHT, SEARCH_CONTEXT_LEX_BOOST, SEARCH_CONTEXT_SEM_BOOST,
     SEARCH_MARGIN_MIN, SEARCH_MARGIN_PENALTY, FUSE_HYBRID_WEIGHT, FUSE_INTENT_WEIGHT,
     LEARN_ANSWER_RELATED_COSINE, NEAR_DUP_LEXICAL, NEAR_DUP_COSINE,
     SEND_MIN_GAP_MS_MIN, SEND_MIN_GAP_MS_MAX, SEND_HOURLY_CAP, SEND_CAP_WINDOW_MS,
-    SEND_QUEUE_MAX_AGE_MS, IDENTICAL_TEXT_HOUR_CAP,
+    SEND_QUEUE_MAX_AGE_MS, SEND_QUEUE_MAX_TASKS, SEND_QUEUE_MAX_BYTES, IDENTICAL_TEXT_HOUR_CAP,
     NOTIFY_BATCH_MS, NOTIFY_BATCH_MAX_LINES, BOT_SENT_ID_TTL_MS,
     CONTACT_NAME_TTL_MS, MEDIA_RETENTION_DAYS, CHAT_MEMORY_USER_TTL_DAYS, HANDOFF_WINDOW_MS,
     PATHS, TRUSTED_DOMAINS, INTENT_WEIGHTS,

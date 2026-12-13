@@ -41,11 +41,11 @@ function currentCache() {
    not the full JID). Returns null for any line that isn't a miss record. */
 function parseMissLine(line) {
     if (!line || typeof line !== "string") return null
-    const m = line.match(/^\s*(.*?)\s+\|\s+FROM:\s+(\S+)\s+\|\s+REASON:\s+(.*?)\s+\|\s+MSG:\s+([\s\S]*)$/)
+    const m = line.match(/^\s*(?:.*?)\s+\|\s+FROM:\s+(\S+)\s+\|\s+REASON:\s+(.*?)\s+\|\s+MSG:\s+([\s\S]*)$/)
     if (!m) return null
-    const text = m[4].trim()
+    const text = m[3].trim()
     if (!text) return null
-    return { jid: m[2], text, reason: m[3].trim() }
+    return { jid: m[1], text, reason: m[2].trim() }
 }
 
 /* Every parseable miss record in the file, oldest first. A missing or

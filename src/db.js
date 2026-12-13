@@ -2,8 +2,7 @@
 /* src/db.js — SQLite databases: conversations, knowledge, review queue. */
 
 const Database = require("better-sqlite3")
-const { PATHS, saveJSON } = require("./config")
-const state = require("./state")
+const { PATHS } = require("./config")
 const { logError } = require("./logging")
 const { publish } = require("./eventBus")
 
@@ -164,31 +163,46 @@ function notificationPendingCount(category) {
         : notificationCountCategoryStmt.get(category).c
 }
 
-function reviewQueueCount() {
-    try { return reviewDB.prepare("SELECT COUNT(*) as c FROM pending").get().c } catch { return 0 }
+const REVIEW_STORE_UNAVAILABLE = "review_store_unavailable"
+function reviewStoreFailure(operation, error) {
+    logError(`db.${operation}`, "review queue storage operation failed", error)
+    return { ok: false, code: REVIEW_STORE_UNAVAILABLE }
 }
-function reviewNext() {
-    try { return reviewDB.prepare("SELECT * FROM pending ORDER BY id ASC LIMIT 1").get() || null } catch { return null }
+function reviewQueueCountResult() {
+    try { return { ok: true, value: reviewDB.prepare("SELECT COUNT(*) as c FROM pending").get().c } }
+    catch (e) { return reviewStoreFailure("reviewQueueCount", e) }
 }
-function reviewAdd(q, a, ctx) {
+function reviewNextResult() {
+    try { return { ok: true, value: reviewDB.prepare("SELECT * FROM pending ORDER BY id ASC LIMIT 1").get() || null } }
+    catch (e) { return reviewStoreFailure("reviewNext", e) }
+}
+function reviewAddResult(q, a, ctx) {
     try {
         // Duplicate suppression — the same question pending
         // twice never creates a second row (was: 10 asks = 10 rows + 10 notifications).
         const dup = reviewFindByQuestionStmt.get(q)
-        if (dup) return { id: dup.id, deduped: true }
+        if (dup) return { ok: true, value: { id: dup.id, deduped: true } }
         const info = reviewInsertStmt.run(q, a, ctx || "", Date.now())
-        publish("review", { action: "added", id: info.lastInsertRowid, deduped: false })
-        return { id: info.lastInsertRowid, deduped: false }
-    } catch { return null }
+        const value = { id: info.lastInsertRowid, deduped: false }
+        publish("review", { action: "added", id: value.id, deduped: false })
+        return { ok: true, value }
+    } catch (e) { return reviewStoreFailure("reviewAdd", e) }
 }
-function reviewDelete(id) {
+function reviewDeleteResult(id) {
     try {
         const info = reviewDB.prepare("DELETE FROM pending WHERE id = ?").run(id)
         const removed = info.changes > 0
         if (removed) publish("review", { action: "deleted", id })
-        return removed
-    } catch { return false }
+        return { ok: true, value: removed }
+    } catch (e) { return reviewStoreFailure("reviewDelete", e) }
 }
+
+// Legacy shapes remain for compatibility, but failures are now logged and all
+// active operator paths use the typed results above instead of false-empty values.
+function reviewQueueCount() { const result = reviewQueueCountResult(); return result.ok ? result.value : 0 }
+function reviewNext() { const result = reviewNextResult(); return result.ok ? result.value : null }
+function reviewAdd(q, a, ctx) { const result = reviewAddResult(q, a, ctx); return result.ok ? result.value : null }
+function reviewDelete(id) { const result = reviewDeleteResult(id); return result.ok ? result.value : false }
 
 function saveConversation(user, msg, direction) {
     try {
@@ -206,6 +220,7 @@ module.exports = {
     convoDB, knowledgeDB, reviewDB,
     getKnowledgeNeedsRebuild,
     reviewQueueCount, reviewNext, reviewAdd, reviewDelete,
+    reviewQueueCountResult, reviewNextResult, reviewAddResult, reviewDeleteResult,
     notificationAdd, notificationCategories, notificationNext, notificationDelete, notificationPendingCount,
     saveConversation, closeAllDatabases
 }

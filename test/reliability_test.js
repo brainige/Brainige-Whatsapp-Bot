@@ -23,7 +23,11 @@ mod._resolveFilename = function (request, ...args) {
 process.env.VT_API_KEY = ""
 process.env.ADMIN = "smoketest_admin@c.us"
 
-const TEST_USER = "0000000000@c.us"
+const TEST_RUN_ID = process.pid.toString(36)
+const TEST_MARK = `TESTQ${TEST_RUN_ID}`
+const TEST_USER = `0000000000${process.pid}@c.us`
+const TEST_USER_NUMBER = TEST_USER.split("@")[0]
+const tq = value => String(value).replace(/TESTQ/gi, TEST_MARK)
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 let pass = 0, fail = 0
@@ -46,6 +50,7 @@ async function main() {
     const snapKnowledge = snapshotFile(PATHS.KNOWLEDGE)
     const snapKnowledgeBak = snapshotFile(PATHS.KNOWLEDGE + ".bak")
     const snapCache = snapshotFile(PATHS.EMBED_CACHE)
+    const snapCacheOld = snapshotFile(PATHS.EMBED_CACHE + ".old.json")
     const snapMemory = snapshotFile(PATHS.MEMORY)
     const snapSettings = snapshotFile(PATHS.SETTINGS)
     const snapSettingsBak = snapshotFile(PATHS.SETTINGS + ".bak")   // saveJSON keeps .bak for settings/memory now
@@ -118,28 +123,28 @@ async function main() {
     console.log("\n── learning ladder (tiers) ──")
     const reviewRowsBefore = reviewDB.prepare("SELECT COUNT(*) c FROM pending").get().c
 
-    const okLLM = await knowledge.learn("what is your name TESTQ", "My name is Utsab TESTQ", true, 0.1, "unit test")
+    const okLLM = await knowledge.learn(tq("what is your name TESTQ"), tq("My name is Utsab TESTQ"), true, 0.1, "unit test")
     check("LLM answer routes to REVIEW queue (owner's safest choice)", okLLM === true)
-    check("LLM pair NOT committed to knowledge", !state.knowledge.entries.some(e => e.message.includes("what is your name testq")))
-    const llmRow = reviewDB.prepare("SELECT * FROM pending WHERE question LIKE '%testq%' ORDER BY id DESC").all()
-    check("LLM pair IS in the review queue", llmRow.some(r => (r.answer || "").toLowerCase().includes("my name is utsab testq")))
+    check("LLM pair NOT committed to knowledge", !state.knowledge.entries.some(e => e.message.includes(tq("what is your name TESTQ").toLowerCase())))
+    const llmRow = reviewDB.prepare("SELECT * FROM pending WHERE question LIKE ? ORDER BY id DESC").all(`%${TEST_MARK.toLowerCase()}%`)
+    check("LLM pair IS in the review queue", llmRow.some(r => (r.answer || "").toLowerCase().includes(tq("my name is utsab TESTQ").toLowerCase())))
 
-    const okLLMG11 = await knowledge.learn("what time TESTQ", "when will you be free TESTQ?", true, 0.1, "unit test")
+    const okLLMG11 = await knowledge.learn(tq("what time TESTQ"), tq("when will you be free TESTQ?"), true, 0.1, "unit test")
     check("LLM answer that is itself a question is dropped", okLLMG11 === false)
 
-    const okAuto = await knowledge.learn("what is the TESTQ price of delivery", "it is 500 rupees for TESTQ", false, 1.0, "owner phone reply", "auto")
+    const okAuto = await knowledge.learn(tq("what is the TESTQ price of delivery"), tq("it is 500 rupees for TESTQ"), false, 1.0, "owner phone reply", "auto")
     check("owner auto pair with strong relatedness commits DIRECTLY", okAuto === true)
-    check("owner pair present in knowledge.json entries", state.knowledge.entries.some(e => e.message.includes("testq price of delivery")))
+    check("owner pair present in knowledge.json entries", state.knowledge.entries.some(e => e.message.includes(tq("TESTQ price of delivery").toLowerCase())))
 
-    const okAutoG11 = await knowledge.learn("where is the TESTQ shop located", "when does the TESTQ shop open?", false, 1.0, "owner phone reply", "auto")
+    const okAutoG11 = await knowledge.learn(tq("where is the TESTQ shop located"), tq("when does the TESTQ shop open?"), false, 1.0, "owner phone reply", "auto")
     check("owner auto pair with question-as-answer goes to REVIEW", okAutoG11 === true)
-    check("question-shaped answer NOT committed", !state.knowledge.entries.some(e => e.message.includes("testq shop located")))
+    check("question-shaped answer NOT committed", !state.knowledge.entries.some(e => e.message.includes(tq("TESTQ shop located").toLowerCase())))
 
     const okGarbage = await knowledge.learn("ok", "lol", false, 1.0, "unit test", "auto")
     check("garbage pair rejected by gates", okGarbage === false)
 
-    const okExplicit = await knowledge.learn("manual TESTQ training pair", "manual TESTQ training answer")
-    check("!train (explicit) still commits directly", okExplicit === true && state.knowledge.entries.some(e => e.message.includes("manual testq training pair")))
+    const okExplicit = await knowledge.learn(tq("manual TESTQ training pair"), tq("manual TESTQ training answer"))
+    check("!train (explicit) still commits directly", okExplicit === true && state.knowledge.entries.some(e => e.message.includes(tq("manual TESTQ training pair").toLowerCase())))
 
     /* ═══════════ owner phone-reply pairing via the handler ═══════════ */
     console.log("\n── handler — customer question held, owner reply pairs ──")
@@ -147,24 +152,24 @@ async function main() {
     const entriesBeforeHandler = state.knowledge.entries.length
 
     const custMsg = {
-        id: { _serialized: "TESTMSG_C1_INCOMING" }, body: "what is the TESTQ delivery time",
+        id: { _serialized: `TESTMSG_C1_INCOMING_${TEST_RUN_ID}` }, body: tq("what is the TESTQ delivery time"),
         fromMe: false, from: TEST_USER, hasMedia: false, type: "chat", hasQuotedMsg: false,
         reply: async () => ({ id: { _serialized: "X" } }),
         getChat: async () => ({ name: null }), getQuotedMessage: async () => null
     }
     await handler.onMessage(custMsg)
-    check("customer question is held as pending question", tracking.getLastMessage(TEST_USER) === "what is the TESTQ delivery time")
+    check("customer question is held as pending question", tracking.getLastMessage(TEST_USER) === tq("what is the TESTQ delivery time"))
     check("customer message alone learns NOTHING (no customer→customer pairs)", state.knowledge.entries.length === entriesBeforeHandler)
 
     const ownerMsg = {
-        id: { _serialized: "TESTMSG_C1_OWNER" }, body: "the TESTQ delivery time is 2 days",
+        id: { _serialized: `TESTMSG_C1_OWNER_${TEST_RUN_ID}` }, body: tq("the TESTQ delivery time is 2 days"),
         fromMe: true, from: TEST_USER, to: TEST_USER, hasMedia: false, type: "chat", hasQuotedMsg: false,
         reply: async () => ({ id: { _serialized: "X" } }),
         getChat: async () => ({ name: null }), getQuotedMessage: async () => null
     }
     await handler.onMessage(ownerMsg)
     check("owner phone reply taught the pair (auto source)", state.knowledge.entries.length === entriesBeforeHandler + 1)
-    check("pair is the question the customer asked", state.knowledge.entries.some(e => e.message.includes("testq delivery time")))
+    check("pair is the question the customer asked", state.knowledge.entries.some(e => e.message.includes(tq("TESTQ delivery time").toLowerCase())))
 
     /* ═══════════ pause trigger + notify + digest counter ═══════════ */
     console.log("\n── pause trigger matrix ──")
@@ -278,6 +283,59 @@ async function main() {
     check("flush writes the memory file", fs.readFileSync(PATHS.MEMORY, "utf8").includes("c4 dirty probe message"))
     check("dirty flag cleared after flush", state.memoryDirty === false)
 
+    /* P1 F-28: an older flush must not clear a newer revision. */
+    const originalMemoryWrite = fs.promises.writeFile
+    let releaseMemoryWrite = () => { }
+    try {
+        let writeStartedResolve
+        let shouldDelayFirstWrite = true
+        const writeStarted = new Promise(resolve => { writeStartedResolve = resolve })
+        fs.promises.writeFile = async (...args) => {
+            if (shouldDelayFirstWrite && String(args[0]).includes("chat_memory.json")) {
+                shouldDelayFirstWrite = false
+                writeStartedResolve()
+                await new Promise(resolve => { releaseMemoryWrite = resolve })
+            }
+            return originalMemoryWrite(...args)
+        }
+        updatePersistentMemory(TEST_USER, "F28 first revision", "chat")
+        const olderFlush = flushPersistentMemory()
+        await writeStarted
+        updatePersistentMemory(TEST_USER, "F28 newer revision", "chat")
+        releaseMemoryWrite()
+        await olderFlush
+        check("an update during the write keeps the dirty flag set", state.memoryDirty === true)
+        await flushPersistentMemory()
+        const latestMemory = fs.readFileSync(PATHS.MEMORY, "utf8")
+        check("the next flush persists the newer revision and clears dirty",
+            latestMemory.includes("F28 newer revision") && state.memoryDirty === false)
+    } finally {
+        releaseMemoryWrite()
+        fs.promises.writeFile = originalMemoryWrite
+    }
+
+    /* P1 F-28: flush calls share one write chain, never one temp file race. */
+    try {
+        let activeWrites = 0
+        let maximumActiveWrites = 0
+        fs.promises.writeFile = async (...args) => {
+            if (String(args[0]).includes("chat_memory.json")) {
+                activeWrites++
+                maximumActiveWrites = Math.max(maximumActiveWrites, activeWrites)
+                await sleep(20)
+                const result = await originalMemoryWrite(...args)
+                activeWrites--
+                return result
+            }
+            return originalMemoryWrite(...args)
+        }
+        updatePersistentMemory(TEST_USER, "F28 overlapping flush probe", "chat")
+        await Promise.all([flushPersistentMemory(), flushPersistentMemory()])
+        check("overlapping flush calls serialize their file writes", maximumActiveWrites === 1)
+    } finally {
+        fs.promises.writeFile = originalMemoryWrite
+    }
+
     /* ═══════════ logError writes + coalesces ═══════════ */
     console.log("\n── logError — visible + flood-proof ──")
     for (let i = 0; i < 60; i++) logError("TESTC5", "coalesce probe", new Error("boom"))
@@ -288,6 +346,7 @@ async function main() {
 
     /* ═══════════ old-format embedding cache parked, never loaded ═══════════ */
     console.log("\n── embedding cache migration (v2 keys) ──")
+    embedCache.loadEmbedCache() // migration is lazy; do not depend on earlier learning calls
     check("old-format cache parked as .old.json", fs.existsSync(PATHS.EMBED_CACHE + ".old.json"))
     check("old (unprefixed) entries are never read", embedCache.getCachedEmbedding("anything") === null)
     const twoLong = ["x".repeat(300) + " alpha", "x".repeat(300) + " beta"]
@@ -418,11 +477,51 @@ async function main() {
         state.clientActive = true
     }
 
+    /* P2 F-26: old-client listeners and destroy markers are bounded. */
+    console.log("\n── F-26 old-client listener and marker cleanup ──")
+    check("client listener bind/detach APIs are exposed",
+        typeof reconnect.bindClientListener === "function" && typeof reconnect.detachClientListeners === "function")
+    if (typeof reconnect.bindClientListener === "function" && typeof reconnect.detachClientListeners === "function") {
+        const EventEmitter = require("events")
+        const oldClient = new EventEmitter()
+        oldClient.initialize = async () => { }
+        oldClient.destroy = async () => { }
+        let oldDeliveries = 0
+        const f26Fatal = []
+        reconnect.bindClientListener(oldClient, "message_create", () => { oldDeliveries++ })
+        state.adminClient = oldClient
+        state.clientActive = true
+        state.reconnectAttempts = 0
+        reconnect.init({
+            state, sleep: async () => { }, notifyAdmin: () => { }, logError: () => { },
+            DESTROY_TIMEOUT_MS: 5, READY_WATCHDOG_MS: 1000, DESTROYED_CLIENT_MARKER_MS: 30,
+            createAndBindClient: () => {
+                const client = { initialize: async () => { }, destroy: async () => { } }
+                state.adminClient = client
+                return client
+            },
+            rebuildIfChanged: async () => { }, onFatal: reason => f26Fatal.push(reason)
+        })
+        await reconnect.attemptReconnect("F26 old-client cleanup")
+        reconnect.onReady()
+        oldClient.emit("message_create", {})
+        check("destroy detaches application listeners so an old client cannot deliver again",
+            oldDeliveries === 0 && oldClient.listenerCount("message_create") === 0)
+        state.reconnectAttempts = RECONNECT_MAX_RETRIES
+        reconnect.onDisconnected("stale disconnect inside the safety window", oldClient)
+        check("the old-client disconnect marker still suppresses a late duplicate", f26Fatal.length === 0)
+        await sleep(55)
+        reconnect.onDisconnected("old reference after marker expiry", oldClient)
+        check("the retained old-client marker expires after the bounded safety window", f26Fatal.length === 1)
+        reconnect.giveUp("F26 cleanup")
+        state.clientActive = true
+    }
+
     /* ═══════════ cleanup: leave the project pristine ═══════════ */
     console.log("\n── cleanup ──")
-    try { knowledgeDB.prepare("DELETE FROM knowledge WHERE message LIKE '%testq%'").run() } catch { }
-    try { knowledgeDB.prepare("DELETE FROM knowledge WHERE message LIKE '%manual testq%'").run() } catch { }
-    try { reviewDB.prepare("DELETE FROM pending WHERE question LIKE '%testq%'").run() } catch { }
+    const testMarkLower = TEST_MARK.toLowerCase()
+    try { knowledgeDB.prepare("DELETE FROM knowledge WHERE LOWER(message) LIKE ?").run(`%${testMarkLower}%`) } catch { }
+    try { reviewDB.prepare("DELETE FROM pending WHERE LOWER(question) LIKE ?").run(`%${testMarkLower}%`) } catch { }
     try { convoDB.prepare("DELETE FROM conversations WHERE user = ?").run(TEST_USER) } catch { }
     delete state.persistentMemory[TEST_USER]
 
@@ -430,28 +529,27 @@ async function main() {
     restoreFile(PATHS.KNOWLEDGE, snapKnowledge)
     restoreFile(PATHS.KNOWLEDGE + ".bak", snapKnowledgeBak)
     restoreFile(PATHS.EMBED_CACHE, snapCache)
-    if (fs.existsSync(PATHS.EMBED_CACHE + ".old.json")) {
-        // if the ORIGINAL cache was itself old-format, keep the parked copy
-        // next to it; otherwise remove our test artifact
-        if (snapCache !== null) fs.removeSync(PATHS.EMBED_CACHE + ".old.json")
-    }
+    restoreFile(PATHS.EMBED_CACHE + ".old.json", snapCacheOld)
     restoreFile(PATHS.MEMORY, snapMemory)
     restoreFile(PATHS.SETTINGS, snapSettings)
     restoreFile(PATHS.SETTINGS + ".bak", snapSettingsBak)   // hygiene
     restoreFile(PATHS.MEMORY + ".bak", snapMemoryBak)        // hygiene
     restoreFile(PATHS.PROCESSED_IDS, snapProcessedIds)
 
-    // strip test noise from append-only logs
+    // Strip only this run's noise; another session's TESTQ residue is not ours.
     for (const f of [PATHS.LOG_HN, PATHS.LOG_ADMIN, PATHS.LOG_ERRORS]) {
         try {
             if (!fs.existsSync(f)) continue
-            const lines = fs.readFileSync(f, "utf8").split("\n").filter(l => l && !l.includes("TESTC5") && !l.includes("0000000000") && !l.includes("testq"))
+            const lines = fs.readFileSync(f, "utf8").split("\n").filter(l => {
+                if (!l) return false
+                return !l.includes("TESTC5") && !l.includes(TEST_USER_NUMBER) && !l.toLowerCase().includes(testMarkLower)
+            })
             fs.writeFileSync(f, lines.length ? lines.join("\n") + "\n" : "")
         } catch { }
     }
     for (const f of [
-        path.join(PATHS.LOG_CHATS, "0000000000.txt"),
-        path.join(PATHS.LLM_CTX_CHATS, "0000000000.txt"),
+        path.join(PATHS.LOG_CHATS, `${TEST_USER_NUMBER}.txt`),
+        path.join(PATHS.LLM_CTX_CHATS, `${TEST_USER_NUMBER}.txt`),
         PATHS.KNOWLEDGE + ".corrupt_UNIT",
     ]) { try { fs.removeSync(f) } catch { } }
 

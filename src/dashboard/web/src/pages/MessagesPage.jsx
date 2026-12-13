@@ -5,7 +5,7 @@ import Icon from '../components/Icons.jsx'
 import MessageThread from '../components/MessageThread.jsx'
 import { useDashboard } from '../components/DashboardContext.jsx'
 import { filterConversations, resolveSelectedConversation, syncSelectedConversationId } from '../data/demoLogic.mjs'
-import { capConversationRows, createArrivalTracker, mergeChatEvent, reconcileConversationHistory } from '../data/liveLogic.mjs'
+import { capConversationRows, createArrivalTracker, createHistoryArrivalTracker, mergeChatEvent, reconcileConversationHistory } from '../data/liveLogic.mjs'
 
 const CONVERSATION_FILTERS = [{ id: 'all', label: 'All' }, { id: 'dm', label: 'DMs' }, { id: 'group', label: 'Groups' }]
 
@@ -30,7 +30,9 @@ export default function MessagesPage() {
   const listRequestRef = useRef(0)
   const listArrivalsRef = useRef(createArrivalTracker())
   const historyRequestsRef = useRef(new Map())
+  const historyRequestSequenceRef = useRef(0)
   const historyArrivalsRef = useRef(new Map())
+  const liveHistoryArrivalsRef = useRef(new Map())
   const workspaceRef = useRef(null)
   const threadFocusRequestedRef = useRef(false)
   const restoreConversationFocusRef = useRef(null)
@@ -41,12 +43,25 @@ export default function MessagesPage() {
   const resolvedSelectedId = selected?.id || null
   selectedIdRef.current = resolvedSelectedId
 
-  const loadHistory = useCallback(async (conversationId, force = false) => {
+  const pruneConversationState = useCallback((evictedIds) => {
+    for (const id of evictedIds) {
+      historyRequestsRef.current.delete(id)
+      historyArrivalsRef.current.get(id)?.cancel()
+      historyArrivalsRef.current.delete(id)
+      liveHistoryArrivalsRef.current.delete(id)
+    }
+    if (evictedIds.length) {
+      setHistoryLoadingId((current) => evictedIds.includes(current) ? null : current)
+      setHistoryError((current) => current && evictedIds.includes(current.id) ? null : current)
+      setLastMessageId(null)
+    }
+  }, [])
+
+  const loadHistory = useCallback(async (conversationId) => {
     if (!conversationId) return
-    const previousRequest = historyRequestsRef.current.get(conversationId) || 0
-    const requestId = previousRequest + 1
-    const tracker = createArrivalTracker()
-    tracker.begin()
+    const requestId = ++historyRequestSequenceRef.current
+    const journal = liveHistoryArrivalsRef.current.get(conversationId)
+    const tracker = createHistoryArrivalTracker(journal ? [...journal.values()] : [])
     historyRequestsRef.current.set(conversationId, requestId)
     historyArrivalsRef.current.set(conversationId, tracker)
     setHistoryLoadingId(conversationId)
@@ -54,20 +69,23 @@ export default function MessagesPage() {
     try {
       const payload = await api.chatHistory(conversationId, 200)
       if (historyRequestsRef.current.get(conversationId) !== requestId || !payload.conversation) return
-      const arrivals = tracker.finish([])
-      const reconciled = reconcileConversationHistory(payload.conversation, arrivals, { limit: 200 })
-      setConversations((current) => current.map((row) => row.id === conversationId ? { ...row, ...reconciled, historyLoaded: true } : row))
+      const arrivals = tracker.finish()
+      setConversations((current) => current.map((row) => {
+        if (row.id !== conversationId) return row
+        const reconciled = reconcileConversationHistory(payload.conversation, arrivals, { limit: 200, currentMessageCount: row.messageCount })
+        return { ...row, ...reconciled, historyLoaded: true }
+      }))
       historyArrivalsRef.current.delete(conversationId)
+      liveHistoryArrivalsRef.current.delete(conversationId)
+      setHistoryError((current) => current?.id === conversationId ? null : current)
     } catch (error) {
-      if (historyRequestsRef.current.get(conversationId) === requestId) {
-        tracker.cancel()
-        historyArrivalsRef.current.delete(conversationId)
-      }
+      if (historyRequestsRef.current.get(conversationId) !== requestId) return
+      tracker.cancel()
+      historyArrivalsRef.current.delete(conversationId)
       if (error?.name !== 'AbortError') setHistoryError({ id: conversationId, message: error?.message || 'Conversation history could not be loaded.' })
     } finally {
       if (historyRequestsRef.current.get(conversationId) === requestId) setHistoryLoadingId(null)
     }
-    void force
   }, [api])
 
   const loadList = useCallback(async () => {
@@ -80,16 +98,42 @@ export default function MessagesPage() {
       const freshRows = Array.isArray(payload.rows) ? payload.rows : []
       const arrivals = listArrivalsRef.current.finish([])
       setConversations((current) => {
+        const clearChatIds = new Set(freshRows.filter((row) => {
+          const previous = current.find((candidate) => candidate.id === row.id)
+          return previous && Number(row.messageCount || 0) === 0 && Number(row.timestamp || 0) >= Number(previous.timestamp || 0)
+        }).map((row) => row.id))
         const base = freshRows.map((row) => {
           const previous = current.find((candidate) => candidate.id === row.id)
+          const cleared = clearChatIds.has(row.id)
           return {
             ...row,
-            messages: previous?.messages || [],
-            historyLoaded: Boolean(previous?.historyLoaded && Number(row.timestamp || 0) <= Number(previous.timestamp || 0)),
+            messages: cleared ? [] : previous?.messages || [],
+            historyLoaded: cleared ? false : Boolean(previous?.historyLoaded && Number(row.timestamp || 0) <= Number(previous.timestamp || 0)),
           }
         })
-        const merged = arrivals.reduce((rows, event) => mergeChatEvent(rows, event, { selectedId: selectedIdRef.current }), base)
-        return capConversationRows(merged.sort((left, right) => Number(right.timestamp || 0) - Number(left.timestamp || 0)), { selectedId: selectedIdRef.current }).rows
+        const arrivalChatIds = new Set(arrivals.map((event) => event.conversationId || event.id))
+        const freshById = new Map(freshRows.map((row) => [row.id, row]))
+        let merged = arrivals.reduce((rows, event) => clearChatIds.has(event.conversationId || event.id)
+          ? rows
+          : mergeChatEvent(rows, event, { selectedId: selectedIdRef.current }), base)
+        merged = merged.map((row) => {
+          if (clearChatIds.has(row.id)) return { ...row, messageCount: 0 }
+          const previous = current.find((candidate) => candidate.id === row.id)
+          if (!previous) return row
+          const freshCount = Number(freshById.get(row.id)?.messageCount || 0)
+          const snapshotIsOlder = Number(freshById.get(row.id)?.timestamp || 0) < Number(previous.timestamp || 0)
+          if (!arrivalChatIds.has(row.id) && !snapshotIsOlder) return row
+          // A list response can predate arrivals already counted in the live
+          // row. Keep that total during an arrival race or any older snapshot;
+          // the clear case above has already handled an authoritative zero.
+          return { ...row, messageCount: Math.max(freshCount, Number(previous.messageCount || 0)) }
+        })
+        const capped = capConversationRows(merged.sort((left, right) => Number(right.timestamp || 0) - Number(left.timestamp || 0)), { selectedId: selectedIdRef.current })
+        const retained = new Set(capped.rows.map((row) => row.id))
+        const evicted = current.filter((row) => !retained.has(row.id)).map((row) => row.id)
+        const resetIds = [...new Set([...evicted, ...clearChatIds])]
+        if (resetIds.length) window.queueMicrotask(() => pruneConversationState(resetIds))
+        return capped.rows
       })
       setListError('')
       return freshRows
@@ -100,12 +144,12 @@ export default function MessagesPage() {
     } finally {
       if (requestId === listRequestRef.current) setListLoading(false)
     }
-  }, [api])
+  }, [api, pruneConversationState])
 
   const refreshAll = useCallback(async () => {
     const freshRows = await loadList()
     const targetId = freshRows.some((row) => row.id === selectedIdRef.current) ? selectedIdRef.current : freshRows[0]?.id
-    if (targetId) await loadHistory(targetId, true)
+    if (targetId) await loadHistory(targetId)
   }, [loadHistory, loadList])
 
   useEffect(() => { void loadList() }, [loadList])
@@ -121,19 +165,6 @@ export default function MessagesPage() {
   useEffect(() => {
     if (selected && !selected.historyLoaded && historyLoadingId !== selected.id && historyError?.id !== selected.id) void loadHistory(selected.id)
   }, [selected, historyLoadingId, historyError, loadHistory])
-
-  const pruneConversationState = useCallback((evictedIds) => {
-    for (const id of evictedIds) {
-      historyRequestsRef.current.delete(id)
-      historyArrivalsRef.current.get(id)?.cancel()
-      historyArrivalsRef.current.delete(id)
-    }
-    if (evictedIds.length) {
-      setHistoryLoadingId((current) => evictedIds.includes(current) ? null : current)
-      setHistoryError((current) => current && evictedIds.includes(current.id) ? null : current)
-      setLastMessageId(null)
-    }
-  }, [])
 
   useEffect(() => subscribe((type, data) => {
     const markHeld = () => {
@@ -153,12 +184,19 @@ export default function MessagesPage() {
     }
     const conversationId = data.conversationId || data.id
     listArrivalsRef.current.add(data)
-    historyArrivalsRef.current.get(conversationId)?.add({
+    const arrival = {
       ...data.message,
       name: data.name,
       preview: data.preview,
       timestamp: data.timestamp,
-    })
+    }
+    historyArrivalsRef.current.get(conversationId)?.add(arrival)
+    if (arrival.id) {
+      const journal = liveHistoryArrivalsRef.current.get(conversationId) || new Map()
+      if (!journal.has(arrival.id) && journal.size >= 200) journal.delete(journal.keys().next().value)
+      journal.set(arrival.id, arrival)
+      liveHistoryArrivalsRef.current.set(conversationId, journal)
+    }
     setConversations((current) => {
       const next = mergeChatEvent(current, data, { selectedId: selectedIdRef.current })
       const retained = new Set(next.map((row) => row.id))
@@ -243,7 +281,7 @@ export default function MessagesPage() {
     content = (
       <div ref={workspaceRef} className={isThreadOpen ? 'messages-workspace is-thread-open' : 'messages-workspace'}>
         <ConversationList conversations={visibleConversations} selectedId={resolvedSelectedId} onSelect={selectConversation} />
-        {selected && <MessageThread conversation={selected} loading={historyLoadingId === selected.id && !selected.historyLoaded} error={historyError?.id === selected.id ? historyError.message : ''} onRetry={() => void loadHistory(selected.id, true)} lastMessageId={lastMessageId} onAnimationComplete={() => setLastMessageId(null)} onBack={closeThread} />}
+        {selected && <MessageThread conversation={selected} loading={historyLoadingId === selected.id && !selected.historyLoaded} error={historyError?.id === selected.id ? historyError.message : ''} onRetry={() => void loadHistory(selected.id)} lastMessageId={lastMessageId} onAnimationComplete={() => setLastMessageId(null)} onBack={closeThread} />}
       </div>
     )
   }

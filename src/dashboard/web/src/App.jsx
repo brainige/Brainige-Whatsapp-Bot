@@ -15,13 +15,13 @@ import { NAV_ITEMS } from './data/demoData.mjs'
 import { normalizeHash } from './data/demoLogic.mjs'
 
 function useReducedMotion() {
-  const [reduced, setReduced] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  const [query] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)'))
+  const [reduced, setReduced] = useState(() => query.matches)
   useEffect(() => {
-    const query = window.matchMedia('(prefers-reduced-motion: reduce)')
     const update = () => setReduced(query.matches)
     query.addEventListener('change', update)
     return () => query.removeEventListener('change', update)
-  }, [])
+  }, [query])
   return reduced
 }
 
@@ -44,8 +44,9 @@ function DashboardApp() {
     return () => window.removeEventListener('hashchange', onHashChange)
   }, [])
 
+  const item = NAV_ITEMS.find((entry) => entry.id === route.id)
+
   useEffect(() => {
-    const item = NAV_ITEMS.find((entry) => entry.id === route.id)
     document.title = authState === 'ready'
       ? `${item ? item.title : 'Page not found'} | Brainige Dashboard`
       : 'Connect | Brainige Dashboard'
@@ -53,7 +54,7 @@ function DashboardApp() {
       previousRouteRef.current = route.id
       document.getElementById('main-content')?.focus({ preventScroll: true })
     }
-  }, [route.id, authState])
+  }, [route.id, authState, item])
 
   useEffect(() => {
     try { window.localStorage.setItem('brainige-motion-paused', String(paused)) } catch { /* preference storage is optional */ }
@@ -69,7 +70,7 @@ function DashboardApp() {
   else if (route.id === 'review') page = <ReviewPage />
   else page = <NotFoundPage />
 
-  const announcement = route.id === 'not-found' ? 'Page not found' : `${NAV_ITEMS.find((item) => item.id === route.id)?.title} page`
+  const announcement = route.id === 'not-found' ? 'Page not found' : `${item?.title} page`
 
   return (
     <AppShell routeId={route.id} paused={paused} reduced={reduced} connection={connection} onLogout={() => logout('')} onToggleMotion={() => setPaused((value) => !value)}>

@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "policy": "Block every critical and every new or worse high advisory; report accepted existing findings.",
+  "advisories": [
+    {
+      "package": "basic-ftp",
+      "id": 1240853,
+      "url": "https://github.com/advisories/GHSA-c475-qrg2-pj4r",
+      "title": "basic-ftp: Quadratic-time CPU denial of service in Client.list() Unix directory-listing parser (RE_LINE backtracking)",
+      "severity": "high",
+      "vulnerable_versions": "<=6.2.0"
+    },
+    {
+      "package": "basic-ftp",
+      "id": 1246355,
+      "url": "https://github.com/advisories/GHSA-5pm8-86m8-9m6r",
+      "title": "basic-ftp: Uncaught TypeError in MLSD directory-listing parser via __proto__ fact name causes DoS in Client.list()",
+      "severity": "moderate",
+      "vulnerable_versions": "<=6.2.3"
+    },
+    {
+      "package": "basic-ftp",
+      "id": 1246367,
+      "url": "https://github.com/advisories/GHSA-r4jh-29pc-gfqr",
+      "title": "basic-ftp: Uncaught exception crashes the Node.js process when a password (or resumed-download path) contains CR/LF",
+      "severity": "moderate",
+      "vulnerable_versions": "<=6.2.2"
+    },
+    {
+      "package": "extract-zip",
+      "id": 1139346,
+      "url": "https://github.com/advisories/GHSA-jmr9-qjv8-65gv",
+      "title": "extract-zip unvalidated symlink path traversal",
+      "severity": "high",
+      "vulnerable_versions": "<=2.0.1"
+    },
+    {
+      "package": "extract-zip",
+      "id": 1193685,
+      "url": "https://github.com/advisories/GHSA-7pqw-9j4j-h8q3",
+      "title": "extract-zip allows arbitrary file writes through symlink archive entries",
+      "severity": "high",
+      "vulnerable_versions": "<=2.0.1"
+    },
+    {
+      "package": "glob",
+      "id": 1250742,
+      "url": "https://github.com/advisories/GHSA-3g3m-2fjr-6pw4",
+      "title": "Glob: AbortSignal cancellation bypass allows post-timeout filesystem traversal",
+      "severity": "moderate",
+      "vulnerable_versions": ">=9.0.0 <13.0.7"
+    },
+    {
+      "package": "glob",
+      "id": 1251594,
+      "url": "https://github.com/advisories/GHSA-c6wh-w8c3-cv3g",
+      "title": "Glob: Absolute `ignore` pattern silently bypassed when `root`/`cwd` path contains braces",
+      "severity": "moderate",
+      "vulnerable_versions": "<=14.0.5"
+    },
+    {
+      "package": "minimatch",
+      "id": 1244623,
+      "url": "https://github.com/advisories/GHSA-g3hv-75wg-m249",
+      "title": "minimatch has potential denial of service via globparts amplification",
+      "severity": "moderate",
+      "vulnerable_versions": ">=7.0.0 <11.0.1"
+    },
+    {
+      "package": "minimatch",
+      "id": 1251034,
+      "url": "https://github.com/advisories/GHSA-c859-jr93-m5j4",
+      "title": "minimatch: minimatch.escape() output matches more or less than the literal input",
+      "severity": "moderate",
+      "vulnerable_versions": ">=7.4.0 <=11.0.7"
+    },
+    {
+      "package": "zod",
+      "id": 1243066,
+      "url": "https://github.com/advisories/GHSA-mrhx-c7xc-m3w5",
+      "title": "Zod can exhaust memory while validating oversized constrained collections",
+      "severity": "high",
+      "vulnerable_versions": "<4.6.6"
+    }
+  ]
+}

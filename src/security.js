@@ -20,6 +20,23 @@ const { logError } = require("./logging")
 const { publish } = require("./eventBus")
 
 const URL_CACHE_MAX = 500
+const URL_CACHE_MAX_AGE_MS = 5 * 60 * 1000
+function verdictCacheTtlMs(headers) {
+    let value = ""
+    if (headers && typeof headers.get === "function") value = headers.get("cache-control") || ""
+    else if (headers) {
+        const key = Object.keys(headers).find(name => name.toLowerCase() === "cache-control")
+        if (key) value = headers[key]
+    }
+    const directives = String(value || "").split(",").map(part => part.trim().toLowerCase()).filter(Boolean)
+    if (!directives.includes("public")) return 0
+    if (["no-store", "no-cache", "must-revalidate", "private"].some(name => directives.includes(name))) return 0
+    const maxAge = directives.find(part => part.startsWith("max-age="))
+    if (!maxAge) return 0
+    const seconds = Number(maxAge.slice("max-age=".length).replace(/^"|"$/g, ""))
+    if (!Number.isFinite(seconds) || seconds <= 0) return 0
+    return Math.min(Math.floor(seconds * 1000), URL_CACHE_MAX_AGE_MS)
+}
 const vtBucket = state.vtBucket
 
 /* S2 fix (ReDoS): the scan budget. Only the first URL_SCAN_MAX_CHARS
@@ -116,12 +133,24 @@ function urlDedupeKey(normalized) {
     } catch { return normalized }
 }
 
+function maskURLMatches(text, onMatch) {
+    let masked = String(text)
+    if (masked.length > URL_SCAN_MAX_CHARS) masked = masked.slice(0, URL_SCAN_MAX_CHARS)   // S2 fix: the scan budget
+    const consume = match => {
+        if (onMatch) onMatch(match)
+        return " "
+    }
+    masked = masked.replace(EMAIL_RE, " ")   // e-mail ≠ link
+    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, consume)
+    masked = masked.replace(SHORTENER_RE, consume)
+    masked = masked.replace(BARE_DOMAIN_RE, consume)
+    return masked
+}
+
 /* All URLs found in the text, NORMALIZED (https:// prefixed, trailing junk
    stripped) and de-duplicated — ready for scanning and the ledger. */
 function extractURLs(text) {
     if (!text) return []
-    let masked = String(text)
-    if (masked.length > URL_SCAN_MAX_CHARS) masked = masked.slice(0, URL_SCAN_MAX_CHARS)   // S2 fix: the scan budget
     const found = []
     const seen = new Set()
     const add = raw => {
@@ -132,10 +161,7 @@ function extractURLs(text) {
         seen.add(key)
         found.push(n)
     }
-    masked = masked.replace(EMAIL_RE, " ")   // e-mail ≠ link
-    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, m => { add(m); return " " })
-    masked = masked.replace(SHORTENER_RE, m => { add(m); return " " })
-    masked = masked.replace(BARE_DOMAIN_RE, m => { add(m); return " " })
+    maskURLMatches(text, add)
     return found
 }
 
@@ -143,13 +169,7 @@ function extractURLs(text) {
    what the sender actually said besides the link(s). */
 function stripURLs(text) {
     if (!text) return ""
-    let out = String(text)
-    if (out.length > URL_SCAN_MAX_CHARS) out = out.slice(0, URL_SCAN_MAX_CHARS)   // S2 fix: same budget
-    out = out.replace(EMAIL_RE, " ")
-    out = out.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, " ")
-    out = out.replace(SHORTENER_RE, " ")
-    out = out.replace(BARE_DOMAIN_RE, " ")
-    return out
+    return maskURLMatches(text)
 }
 
 /* ── A1 fix: hostname-based trusted-domain check ──────────
@@ -241,7 +261,10 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
 
     if (state.urlCache.has(cacheKey)) {
         const c = state.urlCache.get(cacheKey)
-        if (Date.now() - c.time < 86400000) {
+        // Older in-memory entries had no directive TTL; cap them at the same
+        // small bound rather than trusting the previous 24-hour assumption.
+        const ttlMs = Number.isFinite(c.ttlMs) ? c.ttlMs : URL_CACHE_MAX_AGE_MS
+        if (Number.isFinite(c.time) && ttlMs > 0 && Date.now() - c.time < ttlMs) {
             appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, c.safe ? "safe" : "malicious"))
             // Cached-SAFE is silent; a cached
             // UNSAFE verdict is now notified IMMEDIATELY (it never was before).
@@ -276,8 +299,15 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
             )
             const stats = report.data.data.attributes.stats
             const safe = !(stats.malicious >= 1 || stats.suspicious > 0)
-            if (state.urlCache.size >= URL_CACHE_MAX) state.urlCache.delete(state.urlCache.keys().next().value)
-            state.urlCache.set(cacheKey, { safe, time: Date.now() })
+            const ttlMs = verdictCacheTtlMs(report.headers)
+            if (ttlMs > 0) {
+                if (state.urlCache.size >= URL_CACHE_MAX) state.urlCache.delete(state.urlCache.keys().next().value)
+                state.urlCache.set(cacheKey, { safe, time: Date.now(), ttlMs })
+            } else {
+                // Missing, negative, private, or malformed freshness metadata
+                // fails closed: this verdict must be checked again next time.
+                state.urlCache.delete(cacheKey)
+            }
             appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, safe ? "safe" : "malicious"))
             if (!safe) {
                 // A fresh UNSAFE verdict is notified IMMEDIATELY — before,
@@ -309,5 +339,5 @@ async function checkURL(...args) {
 
 module.exports = {
     vtAcquire, vtInitForTests, extractURLs, stripURLs, isTrustedURL, getHostname,
-    getContactName, appendLinkLedger, buildLinkEntry, checkURLDetailed, checkURL, URL_SCAN_MAX_CHARS
+    getContactName, appendLinkLedger, buildLinkEntry, checkURLDetailed, checkURL, verdictCacheTtlMs, URL_SCAN_MAX_CHARS
 }

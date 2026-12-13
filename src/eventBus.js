@@ -9,8 +9,9 @@ const bus = new EventEmitter()
 bus.setMaxListeners(32)
 
 function publish(type, payload) {
-    if (bus.listenerCount(type) === 0) return false
-    for (const listener of bus.rawListeners(type)) {
+    const listeners = bus.rawListeners(type)
+    if (listeners.length === 0) return false
+    for (const listener of listeners) {
         try { listener(payload) } catch { /* dashboard observers are optional */ }
     }
     return true

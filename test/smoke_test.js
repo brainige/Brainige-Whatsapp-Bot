@@ -46,9 +46,10 @@ async function main() {
     check("knowledge.db exists + rebuild ran", fs.existsSync("./memory/knowledge.db"))
 
     console.log("\n── 3. Learning pipeline + review queue ──")
+    const reviewCountBefore = reviewQueueCount()
     const ok = await learn("smoke test question about project deadlines", "smoke test answer about project deadlines", true, 0.1, "test")
     check("LLM-source learn goes to review queue (not auto-commit)", ok === true)
-    check("review queue count is 1", reviewQueueCount() === 1)
+    check("review queue gains exactly one entry", reviewQueueCount() === reviewCountBefore + 1)
 
     console.log("\n── 4. Decision engine + knowledge search ──")
     await learn("smoke test question about project deadlines", "smoke test answer about project deadlines", false)

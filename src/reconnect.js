@@ -27,10 +27,40 @@ const { RECONNECT_MAX_RETRIES, RECONNECT_BASE_DELAY_MS, DESTROY_TIMEOUT_MS, READ
 let deps = null
 let inFlight = false
 let awaitingReady = false
-let pendingDisconnect = false
 let expectedDisconnectClient = null
 let lastDestroyedClient = null
 let watchdogTimer = null
+let destroyedMarkerTimer = null
+const DESTROYED_CLIENT_MARKER_DEFAULT_MS = 30000
+const clientListeners = new WeakMap()
+
+function bindClientListener(client, event, listener) {
+    let bindings = clientListeners.get(client)
+    if (!bindings) { bindings = []; clientListeners.set(client, bindings) }
+    bindings.push({ event, listener })
+    client.on(event, listener)
+}
+function detachClientListeners(client) {
+    const bindings = client && clientListeners.get(client)
+    if (!bindings) return 0
+    if (typeof client.removeListener === "function") {
+        for (const { event, listener } of bindings) client.removeListener(event, listener)
+    }
+    clientListeners.delete(client)
+    return bindings.length
+}
+function scheduleDestroyedMarkerExpiry(client) {
+    if (destroyedMarkerTimer) clearTimeout(destroyedMarkerTimer)
+    const ms = deps && Number.isFinite(deps.DESTROYED_CLIENT_MARKER_MS)
+        ? deps.DESTROYED_CLIENT_MARKER_MS
+        : DESTROYED_CLIENT_MARKER_DEFAULT_MS
+    destroyedMarkerTimer = setTimeout(() => {
+        if (lastDestroyedClient === client) lastDestroyedClient = null
+        if (expectedDisconnectClient === client) expectedDisconnectClient = null
+        destroyedMarkerTimer = null
+    }, ms)
+    if (typeof destroyedMarkerTimer.unref === "function") destroyedMarkerTimer.unref()
+}
 
 function init(d) { deps = d }
 
@@ -39,16 +69,23 @@ async function destroyWithTimeout(client) {
     const timeoutMs = (deps && deps.DESTROY_TIMEOUT_MS) || DESTROY_TIMEOUT_MS
     expectedDisconnectClient = client
     lastDestroyedClient = client
+    let destroyTimer = null
     try {
         await Promise.race([
-            client.destroy(),
-            new Promise((_, reject) => setTimeout(
-                () => reject(new Error(`destroy() timed out after ${timeoutMs}ms (zombie browser?)`)),
-                timeoutMs
-            ))
+            Promise.resolve().then(() => client.destroy()),
+            new Promise((_, reject) => {
+                destroyTimer = setTimeout(
+                    () => reject(new Error(`destroy() timed out after ${timeoutMs}ms (zombie browser?)`)),
+                    timeoutMs
+                )
+            })
         ])
     } catch (e) {
         if (deps) deps.logError("reconnect.destroy", "old client destroy failed/timed out — continuing with a fresh client", e)
+    } finally {
+        if (destroyTimer) clearTimeout(destroyTimer)
+        detachClientListeners(client)
+        scheduleDestroyedMarkerExpiry(client)
     }
 }
 
@@ -117,7 +154,6 @@ function onReady() {
     if (st.reconnectAttempts > 0 || inFlight) console.log("✅ Reconnected successfully — retry counter reset.")
     inFlight = false
     awaitingReady = false
-    pendingDisconnect = false
     expectedDisconnectClient = null   // clear a stale expected marker on every fresh ready
     disarmReadyWatchdog()
     st.reconnectAttempts = 0
@@ -134,7 +170,6 @@ function onDisconnected(reason, client) {
     if (!client && expectedDisconnectClient) { expectedDisconnectClient = null; return }
     expectedDisconnectClient = null
     if (inFlight) {
-        pendingDisconnect = true
         console.log(`🔌 Disconnect seen during a reconnect (${reason}) — noted; 'ready' will clear it.`)
         return
     }
@@ -155,12 +190,12 @@ function qrWaiting() {
 function giveUp(reason) {
     inFlight = false
     awaitingReady = false
-    pendingDisconnect = false
     expectedDisconnectClient = null
     lastDestroyedClient = null
+    if (destroyedMarkerTimer) { clearTimeout(destroyedMarkerTimer); destroyedMarkerTimer = null }
     disarmReadyWatchdog()
     if (deps) deps.state.clientActive = false
     console.error(`🛑 Reconnect chain stopped (${reason}).`)
 }
 
-module.exports = { init, attemptReconnect, armReadyWatchdog, disarmReadyWatchdog, onReady, onDisconnected, qrWaiting, giveUp }
+module.exports = { init, attemptReconnect, armReadyWatchdog, disarmReadyWatchdog, onReady, onDisconnected, qrWaiting, giveUp, bindClientListener, detachClientListeners }

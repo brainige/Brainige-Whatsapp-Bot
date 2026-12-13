@@ -1,6 +1,6 @@
 "use strict"
 /* test/dashboard_test.js — Phase 0 part 1: the fail-closed local server.
-   Real HTTP against 127.0.0.1 on ephemeral ports (listen(0)) — real
+   Real HTTP against 127.0.0.1 on reserved free ports — real
    sockets, real headers, real JSON. No supertest, no new dependency,
    no WhatsApp, no network. The module under test requires NOTHING
    from the project (everything is injected), so no .env is read and
@@ -12,6 +12,7 @@ const os = require("os")
 const fs = require("fs")
 const path = require("path")
 const dashboard = require("../src/dashboard")
+const freePort = require("./helpers/freePort")
 
 let pass = 0, fail = 0
 function check(name, cond) {
@@ -95,9 +96,10 @@ async function main() {
     let port
     const emptyDist = fs.mkdtempSync(path.join(os.tmpdir(), "brainige-dashboard-test-"))
     {
+        port = await freePort()
         const d = dashboard.init({
             getToken: () => TOKEN,
-            getPort: () => 0,                       // 0 = ephemeral — never a fixed port in tests
+            getPort: () => port,
             logError: (loc, ctx, err) => captured.push(`[${loc}] ${ctx} ${err ? (err.message || err) : ""}`),
             distDir: emptyDist,                     // isolated: never depends on the real Phase-1 build
             graceMs: 300
@@ -184,9 +186,10 @@ async function main() {
     console.log("\n── 3. Loopback-only binding ──")
     {
         const lan = lanIPv4()
+        const port = await freePort()
         const d = dashboard.init({
             getToken: () => TOKEN,
-            getPort: () => 0,
+            getPort: () => port,
             logError: () => { },
             graceMs: 200
         })
@@ -213,9 +216,10 @@ async function main() {
            socket closed. */
     console.log("\n── 4. Clean shutdown: idle socket and stuck in-flight socket ──")
     {
+        const port = await freePort()
         const d = dashboard.init({
             getToken: () => TOKEN,
-            getPort: () => 0,
+            getPort: () => port,
             logError: (loc, ctx, err) => captured.push(`[${loc}] ${ctx} ${err ? (err.message || err) : ""}`),
             graceMs: 400
         })
@@ -232,9 +236,10 @@ async function main() {
         idle.destroy()
     }
     {
+        const port = await freePort()
         const d = dashboard.init({
             getToken: () => TOKEN,
-            getPort: () => 0,
+            getPort: () => port,
             logError: (loc, ctx, err) => captured.push(`[${loc}] ${ctx} ${err ? (err.message || err) : ""}`),
             graceMs: 400
         })
@@ -277,7 +282,8 @@ async function main() {
     /* ── 6. P1 F-10: start/stop must be serialized ───────────────────── */
     console.log("\n── 6. start/stop lifecycle race ──")
     {
-        const d = dashboard.init({ getToken: () => TOKEN, getPort: () => 0, logError: () => { }, graceMs: 50 })
+        const port = await freePort()
+        const d = dashboard.init({ getToken: () => TOKEN, getPort: () => port, logError: () => { }, graceMs: 50 })
         let timer = null
         const settled = await Promise.race([
             Promise.all([d.start(), d.stop()]).then(() => true),
@@ -294,9 +300,10 @@ async function main() {
     /* ── 7. The token must never appear in any output ────────────────── */
     console.log("\n── 7. Token-leak guard ──")
     {
+        const port = await freePort()
         const d = dashboard.init({
             getToken: () => TOKEN,
-            getPort: () => 0,
+            getPort: () => port,
             logError: (loc, ctx, err) => captured.push(`[${loc}] ${ctx} ${err ? (err.message || err) : ""}`),
             graceMs: 200
         })

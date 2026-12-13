@@ -6,12 +6,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
-import puppeteer from 'puppeteer'
+import puppeteer from 'puppeteer-core'
+import { isAllowedRequestUrl } from './helpers/requestOrigin.mjs'
 
 // page.evaluate below runs only fixed test-authored DOM functions against the
 // synthetic loopback app. No page text, token, or untrusted string is evaluated.
 const require = createRequire(import.meta.url)
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
+const freePort = require('./helpers/freePort')
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'brainige-fullstack-'))
 const TOKEN = 'synthetic-fullstack-token'
 const originalCwd = process.cwd()
@@ -28,8 +30,8 @@ function check(name, value) {
     console.log(`ok ${checks} - ${name}`)
 }
 function resolveChrome() {
+    if (process.env.PUPPETEER_EXECUTABLE_PATH) return process.env.PUPPETEER_EXECUTABLE_PATH
     const candidates = []
-    try { candidates.push(puppeteer.executablePath()) } catch { }
     candidates.push('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe')
     const found = candidates.find(candidate => candidate && fs.existsSync(candidate))
     if (!found) throw new Error('No local Chrome executable found')
@@ -64,8 +66,9 @@ async function main() {
     logging.logError('fullstack', 'Synthetic fullstack log', null, { quiet: true })
     security.appendLinkLedger(security.buildLinkEntry('https://fullstack.invalid', '1234', 'Synthetic', 'dm', '', 'safe'))
     const reviewId = db.reviewAdd('Synthetic fullstack review', 'Synthetic approved answer', 'test').id
+    const port = await freePort()
     dashboardServer = dashboard.init({
-        getToken: () => TOKEN, getPort: () => 0, logError: logging.logError,
+        getToken: () => TOKEN, getPort: () => port, logError: logging.logError,
         distDir: path.join(projectRoot, 'src/dashboard/dist'), graceMs: 100,
         deps: {
             paths: config.PATHS, state,
@@ -87,7 +90,7 @@ async function main() {
     page.on('request', request => {
         const url = request.url()
         if (/(^|\/)favicon\.ico$/.test(new URL(url).pathname)) { request.respond({ status: 204, body: '' }); return }
-        if (url.startsWith(origin) || url.startsWith('about:') || url.startsWith('data:')) { request.continue(); return }
+        if (isAllowedRequestUrl(url, origin)) { request.continue(); return }
         externalRequests.push(url)
         request.abort()
     })

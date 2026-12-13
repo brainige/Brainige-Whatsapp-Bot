@@ -13,13 +13,30 @@ const { PATHS, VERSION, BRAND_NAME, OWNER_DISPLAY, saveSettingsResult, saveJSON 
 const state = require("./state")
 const { normalize, canonicalize } = require("./text")
 const { getNumber } = require("./util")
-const { isAdminChannel } = require("./notify")
+const { isAdminChannel, notifyAdmin } = require("./notify")
 const { logAdminActivity, logError } = require("./logging")
+const { handoffRemainingMs } = require("./handoff")
+const { hasActiveContext } = require("./memory")
 const { topMisses, clearMisses } = require("./misses")
 const { sendMediaFile } = require("./mediaSend")
 
 let deps = null
 function init(d) { deps = d }
+
+// Typed storage results are used in production. Legacy dependency shapes stay
+// valid for older callers and test fixtures without hiding real DB failures.
+function nextReviewResult() {
+    return deps.reviewNextResult ? deps.reviewNextResult() : { ok: true, value: deps.reviewNext() }
+}
+function reviewCountResult() {
+    return deps.reviewQueueCountResult ? deps.reviewQueueCountResult() : { ok: true, value: deps.reviewQueueCount() }
+}
+function deleteReviewResult(id) {
+    return deps.reviewDeleteResult ? deps.reviewDeleteResult(id) : { ok: true, value: deps.reviewDelete(id) }
+}
+function reviewUnavailableReply() {
+    return "🚨 Review queue storage is unavailable. No queue decision was made; check logs/errors.txt."
+}
 
 function setReviewCurrentId(id) { state.reviewCurrentId = id }
 
@@ -85,7 +102,12 @@ async function approveRowByIdUnlocked(id) {
         }
         return failure
     }
-    const removed = deps.reviewDelete(row.id)
+    const deletion = deleteReviewResult(row.id)
+    if (!deletion.ok) {
+        try { notifyAdmin(`🚨 Review #${row.id} was committed, but review storage became unavailable before its pending row was removed. Do NOT approve it again; check logs/errors.txt.`) } catch { }
+        return { ok: false, committed: true, delete_failed: true, review_unavailable: true, id: row.id }
+    }
+    const removed = deletion.value
     if (!removed) {
         let stillPending = false
         try { stillPending = !!deps.reviewDB.prepare("SELECT 1 AS found FROM pending WHERE id = ?").get(row.id) }
@@ -93,7 +115,7 @@ async function approveRowByIdUnlocked(id) {
         if (stillPending) {
             const err = new Error(`pending review id ${row.id}`)
             logError("admin.approveRowById", "knowledge committed but pending review deletion failed", err)
-            try { require("./notify").notifyAdmin(`🚨 Review #${row.id} was committed, but its pending row could not be removed. Do NOT approve it again; check logs/errors.txt.`) } catch { }
+            try { notifyAdmin(`🚨 Review #${row.id} was committed, but its pending row could not be removed. Do NOT approve it again; check logs/errors.txt.`) } catch { }
             return { ok: false, committed: true, delete_failed: true, id: row.id }
         }
     }
@@ -109,8 +131,9 @@ async function rejectRowById(id, options) {
     try {
         const row = deps.reviewDB.prepare("SELECT id FROM pending WHERE id = ?").get(id)
         if (!row) return { ok: !!o.missingOk, gone: true, id }
-        const removed = deps.reviewDelete(id)
-        if (removed) return { ok: true, id }
+        const deletion = deleteReviewResult(id)
+        if (!deletion.ok) return { ok: false, delete_failed: true, review_unavailable: true, id }
+        if (deletion.value) return { ok: true, id }
         let stillPending = true
         try { stillPending = !!deps.reviewDB.prepare("SELECT 1 AS found FROM pending WHERE id = ?").get(id) } catch { }
         if (!stillPending && o.missingOk) return { ok: true, id }
@@ -155,16 +178,18 @@ function collectStats(readDbs) {
     const knowledgeDB = dbs.knowledgeDB || deps.knowledgeDB
     const reviewDB = dbs.reviewDB || deps.reviewDB
     const kCount = state.knowledgeCache.length
-    const pendingReview = reviewDB
+    const reviewStatus = dbs.reviewDB ? null : reviewCountResult()
+    const pendingReview = dbs.reviewDB
         ? reviewDB.prepare("SELECT COUNT(*) as c FROM pending").get().c
-        : deps.reviewQueueCount()
+        : reviewStatus.ok ? reviewStatus.value : null
     return {
         version: VERSION,
         knowledge_entries: kCount,
         embedded_entries: state.knowledgeCache.filter(r => r.embedding != null).length,
         pending_review: pendingReview,
+        review_store_available: dbs.reviewDB ? true : reviewStatus.ok,
         users_in_memory: Object.keys(state.persistentMemory).length,
-        active_contexts: state.convoMemory.size,
+        active_contexts: collectContexts().length,
         dm_messages: convoDB.prepare("SELECT COUNT(*) as c FROM conversations WHERE user NOT LIKE '%@g.us'").get().c,
         group_messages: convoDB.prepare("SELECT COUNT(*) as c FROM conversations WHERE user LIKE '%@g.us'").get().c,
         llm_calls: state.llmCallCount,
@@ -192,7 +217,7 @@ function formatStatsText(stats) {
     return `📊 Bot Stats v${stats.version}\n──────────────────────\n` +
         `Knowledge entries  : ${kCount}\n` +
         `Embedded entries   : ${stats.embedded_entries}/${kCount}\n` +
-        `Pending review     : ${stats.pending_review}\n` +
+        `Pending review     : ${stats.review_store_available === false ? "unavailable" : stats.pending_review}\n` +
         `Users in memory    : ${stats.users_in_memory}\n` +
         `Active contexts    : ${stats.active_contexts}\n` +
         `DM messages        : ${stats.dm_messages}\n` +
@@ -216,6 +241,7 @@ function formatStatsText(stats) {
 function collectContexts() {
     const rows = []
     for (const [u, ctx] of state.convoMemory.entries()) {
+        if (!hasActiveContext(u)) continue
         rows.push({
             id: getNumber(u),
             messages: ctx.messages.length,
@@ -229,7 +255,7 @@ function collectContexts() {
 function collectHandoffs() {
     const rows = []
     for (const chatId of state.handoffUntil.keys()) {
-        const remainingMs = require("./handoff").handoffRemainingMs(chatId)
+        const remainingMs = handoffRemainingMs(chatId)
         if (remainingMs > 0) rows.push({ id: getNumber(chatId), remaining_s: Math.ceil(remainingMs / 1000) })
     }
     return rows
@@ -308,9 +334,6 @@ function knowledgeMutationFailureReply(replyOrLog, result) {
 function restoreSettingsSnapshot(snapshot, globalPauseUntil) {
     for (const key of Object.keys(state.settings)) {
         if (!Object.prototype.hasOwnProperty.call(snapshot, key)) delete state.settings[key]
-    }
-    for (const key of Object.keys(snapshot)) {
-        if (!Object.prototype.hasOwnProperty.call(state.settings, key)) state.settings[key] = undefined
     }
     Object.assign(state.settings, snapshot)
     state.globalPauseUntil = globalPauseUntil
@@ -521,11 +544,15 @@ async function executeCommand(rawMsg, options) {
     }
     if (msg === "!review") {
         shownBatch = []   // a fresh single show invalidates any listed numbers
-        const row = deps.reviewNext()
+        const next = nextReviewResult()
+        if (!next.ok) return replyOrLog(reviewUnavailableReply())
+        const row = next.value
         if (!row) return replyOrLog("📭 Review queue is empty.")
+        const count = reviewCountResult()
+        if (!count.ok) return replyOrLog(reviewUnavailableReply())
         setReviewCurrentId(row.id)
         return replyOrLog(
-            `📋 Pending entry #${row.id} of ${deps.reviewQueueCount()}:\n\n` +
+            `📋 Pending entry #${row.id} of ${count.value}:\n\n` +
             `Q: ${row.question}\n` +
             `A: ${row.answer}\n` +
             `${row.context ? `Context: ${row.context}\n` : ""}` +
@@ -567,8 +594,10 @@ async function executeCommand(rawMsg, options) {
         if (res.delete_failed) return replyOrLog(`🚨 Knowledge committed, but pending row #${state.reviewCurrentId} could not be removed. Do NOT approve again; check logs/errors.txt.`)
         if (!res.ok) return replyOrLog("⚠️ Commit failed (likely a duplicate of an existing entry) — use !reject to discard it.")
         state.reviewCurrentId = null
-        const next = deps.reviewNext()
-        return replyOrLog(`✅ Committed to knowledge base.${next ? `\n\nNext pending (#${next.id}):\nQ: ${next.question}\nA: ${next.answer}\n!approve / !reject` : "\nQueue is now empty."}`)
+        const next = nextReviewResult()
+        if (!next.ok) return replyOrLog(`✅ Committed to knowledge base.\n${reviewUnavailableReply()}`)
+        const row = next.value
+        return replyOrLog(`✅ Committed to knowledge base.${row ? `\n\nNext pending (#${row.id}):\nQ: ${row.question}\nA: ${row.answer}\n!approve / !reject` : "\nQueue is now empty."}`)
     }
     if (msg.startsWith("!reject ")) {
         const picked = resolveShownSelection(msg.slice(8).trim())
@@ -591,8 +620,10 @@ async function executeCommand(rawMsg, options) {
         if (removed.busy) return replyOrLog("⚠️ This entry is already being changed. Try again after that action finishes.")
         if (removed.delete_failed) return replyOrLog("⚠️ Failed to remove the pending entry. Check logs/errors.txt and try !review again.")
         state.reviewCurrentId = null
-        const next = deps.reviewNext()
-        return replyOrLog(`🗑️ Discarded.${next ? `\n\nNext pending (#${next.id}):\nQ: ${next.question}\nA: ${next.answer}\n!approve / !reject` : "\nQueue is now empty."}`)
+        const next = nextReviewResult()
+        if (!next.ok) return replyOrLog(`🗑️ Discarded.\n${reviewUnavailableReply()}`)
+        const row = next.value
+        return replyOrLog(`🗑️ Discarded.${row ? `\n\nNext pending (#${row.id}):\nQ: ${row.question}\nA: ${row.answer}\n!approve / !reject` : "\nQueue is now empty."}`)
     }
     if (msg === "!export_kb") {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-")
@@ -752,11 +783,13 @@ async function executeCommand(rawMsg, options) {
         return replyOrLog(formatStatsText(collectStats(dbOverrides)))
     }
     if (msg === "!context") {
+        const rows = collectContexts()
+        if (!rows.length) return replyOrLog("No active contexts.")
         let info = "Active conversational contexts:\n"
-        for (const ctx of collectContexts()) {
+        for (const ctx of rows) {
             info += `• ${ctx.id} — ${ctx.messages} msgs, ${ctx.age_s}s ago | tone: ${ctx.tone}\n`
         }
-        return replyOrLog(info.trim() || "No active contexts.")
+        return replyOrLog(info.trim())
     }
     if (msg === "!clean_knowledge") {
         await replyOrLog("🧹 Cleaning knowledge base...")
@@ -768,7 +801,7 @@ async function executeCommand(rawMsg, options) {
             try {
                 if (deps.isGarbage(entry.message) || deps.isGarbage(entry.reply) || deps.isFiller(entry.reply) ||
                     !deps.hasMinimumMeaningfulContent(entry.message) || !deps.hasMinimumMeaningfulContent(entry.reply)) {
-                    toDelete.push(normalize(require("./text").canonicalize(entry.message)))
+                    toDelete.push(normalize(canonicalize(entry.message)))
                     removed++; continue
                 }
                 filtered.push(entry)

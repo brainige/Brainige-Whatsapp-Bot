@@ -18,6 +18,7 @@ You run the bot on your own machine, so customer data stays local. It controls W
 - [Admin commands](#admin-commands)
 - [The dashboard](#the-dashboard)
 - [Testing](#testing)
+- [GitHub CI](#github-ci)
 - [Project layout](#project-layout)
 - [Roadmap](#roadmap)
 - [Community](#community)
@@ -203,29 +204,69 @@ Browser file upload and clickable saved-media links are not included. The WhatsA
 
 ## Testing
 
-For normal verification, run:
+Use Node.js 26 or newer for the isolated test runner. The bot itself still supports Node.js 20 or newer.
+
+For normal backend, dashboard API, and frontend-logic verification, run:
 
 ```bash
-bun run test
+bun run --no-env-file test
 ```
 
-You'll get **941 checks plus a boot test**. They cover bot behavior, dashboard APIs, real browser flows, full-stack wiring, and fault injection for failed disk writes and backups. The boot test starts the real `bot.js` with stubbed WhatsApp and checks a clean Ctrl+C shutdown.
+`npm test` works too. The default command does not run OS-specific or real-browser suites. The boot test starts the real `bot.js` with stubbed WhatsApp and checks a clean Ctrl+C shutdown.
 
-Run a dashboard group or the separate performance check when you need it:
+Run native platform checks and real-browser checks separately:
 
 ```bash
-bun run test:dashboard
-bun run test:dashboard:frontend
-bun run test:dashboard:browser
-bun run test:dashboard:fullstack
-bun run test:dashboard:performance
+bun run --no-env-file test:os
+bun run --no-env-file test:browser
 ```
 
-You'll find 18 checks in the performance suite. It's separate because frame cadence depends on your browser and hardware.
+`test:os` checks the real Node platform/architecture and native SQLite binding, then runs the real sharp image, ONNX runtime, Transformers, ZIP, and BiDi dependency checks on that OS. `test:browser` builds the production frontend, then runs frontend and full-stack browser suites. To run those browser suites against an existing `src/dashboard/dist` without rebuilding, use `bun run --no-env-file test:browser:only`. `bun run --no-env-file test:all` combines the default, OS, and browser groups when you want them in one run.
 
-The suites run offline with synthetic data. Temporary stores isolate fault-injection tests. Other suites snapshot and restore the project files they touch. No real WhatsApp session or external service is used, and secret values are never printed.
+Focused dashboard groups and the separate performance check remain available:
 
-`bun audit` checks public package names and versions against npm's advisory service without changing files. Do not run `bun audit fix` or `bun audit fix --latest` just to reach zero. Review the dry-run and every version change first; major upgrades are separate work.
+```bash
+bun run --no-env-file test:dashboard
+bun run --no-env-file test:dashboard:frontend
+bun run --no-env-file test:dashboard:browser
+bun run --no-env-file test:dashboard:fullstack
+bun run --no-env-file test:dashboard:performance
+```
+
+The performance suite has 18 checks. It is separate because frame cadence depends on your browser and hardware.
+
+Every full or focused test command uses a temporary workspace. Only public source and test inputs are copied there; `.env`, customer data, logs, media, WhatsApp sessions, and existing `node_modules` are not. Dependencies install separately from the frozen Bun lockfile. Node's file permissions deny reads and writes outside the workspace, including child Node processes. Tests use synthetic stores and loopback servers only. This protects normal project tests from accidental private-file access; it is not a security sandbox for hostile non-Node programs.
+
+Run `bun run --no-env-file security:audit` for the dependency policy check. It runs Bun's full production and development dependency audit against a temporary copy of the public manifests, so your real `.env` is not loaded. Every critical advisory and every new or worse high advisory blocks. Reviewed existing findings remain visible in `security/audit-baseline.json`. After an intentional dependency change, review the new report and update that baseline only with `bun run --no-env-file security:audit:baseline`.
+
+Do not run `bun audit fix` or `bun audit fix --latest` just to reach zero. Review every version change first; major upgrades are separate work. `extract-zip` has no patched upstream release at the time of writing, so its two high advisories remain visible rather than being hidden.
+
+## GitHub CI
+
+The workflows run on pushes to `main` and `worktree-for-experiments-and-testing`, pull requests targeting `main`, and manual dispatch. A pull request is still needed to put these checks on `main`.
+
+| Check | What it covers |
+|---|---|
+| Detect affected areas | Selects backend, frontend, both, or neither. Missing or invalid comparison SHAs fail open to a full run. |
+| Lint, format, and bug checks | ESLint for JS/JSX/GSAP, HTML validation, Stylelint, Prettier, workflow YAML/contracts, and seven final-gate scenarios. |
+| Build, Check, Test / Backend | All isolated default suites, including real native image, ONNX, ZIP, and security-policy checks. |
+| Build, Check, Test / Native | Real SQLite, sharp image, ONNX graph, Transformers, ZIP, and BiDi checks on Linux, Windows, and macOS, each on x64 and arm64. |
+| Build Frontend and Frontend pass | Production Vite build, frontend browser tests, and full-stack browser tests. |
+| Security checks | Dependency review on pull requests, the audit baseline gate, and CodeQL security-and-quality analysis. |
+| All required checks pass | The single required gate. It rejects failed jobs, invalid affected-area outputs, and incorrect skips. |
+
+Local equivalents are `bun run --no-env-file quality`, `bun run --no-env-file test`, `bun run --no-env-file test:os`, `bun run --no-env-file test:browser`, and `bun run --no-env-file security:audit`. The performance suite remains manual because timing depends on hardware.
+
+### Auto-fix pull requests
+
+On a `main` push, the separate Auto-fix workflow applies ESLint and Prettier fixes, runs quality checks, then creates a separate fix branch and pull request. **It never pushes a fix directly to `main`.** It also dispatches CI on the fix branch. GitHub may ask a maintainer with write access to select **Approve workflows to run** for a pull request created by automation. Review the fix diff before merging.
+
+### Required GitHub setup
+
+1. Push the branch containing `.github/workflows/` and confirm the CI run is green in the Actions tab.
+2. In **Settings → Actions → General**, allow the Auto-fix workflow to create pull requests. Its separate permissions are limited to Actions, contents, and pull requests; the CI workflow itself has read-only contents permission.
+3. In **Settings → Rules → Rulesets**, protect `main`: require pull requests, require branches to be up to date, block force pushes, and require the status check named **All required checks pass**.
+4. Enable CodeQL code-scanning merge protection and secret scanning with push protection where available. Review open dependency alerts instead of treating the accepted baseline as zero risk.
 
 ## Project layout
 

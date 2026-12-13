@@ -1,8 +1,7 @@
 "use strict"
 /* src/pause.js — per-chat pause, global pause, DND quiet hours (Asia/Kolkata). */
 
-const { CONVO_TTL, TOPIC_SHIFT_TTL, PAUSE_NAMES } = require("./config") // CONVO_TTL/TOPIC_SHIFT_TTL re-exported for compatibility
-const { saveSettings } = require("./config")
+const { PAUSE_NAMES, saveSettings } = require("./config")
 const state = require("./state")
 const { getNumber, istNow, parseHHMM } = require("./util")
 

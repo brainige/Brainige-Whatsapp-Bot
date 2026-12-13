@@ -108,24 +108,62 @@ function listChats(convoDB, options) {
     const limit = boundedLimit(o.limit, 50, 100)
     const since = o.since === undefined || o.since === "" ? 0 : Number(o.since)
     if (!Number.isSafeInteger(since) || since < 0) throw codedError("invalid_since")
-    const rows = since > 0
-        ? convoDB.prepare("SELECT user, MAX(timestamp) AS last_ts, COUNT(*) AS message_count FROM conversations WHERE timestamp > ? GROUP BY user ORDER BY last_ts DESC LIMIT ?").all(since, limit)
-        : convoDB.prepare("SELECT user, MAX(timestamp) AS last_ts, COUNT(*) AS message_count FROM conversations GROUP BY user ORDER BY last_ts DESC LIMIT ?").all(limit)
-    const lastStmt = convoDB.prepare("SELECT message, direction, timestamp FROM conversations WHERE user = ? AND timestamp = ? ORDER BY id DESC LIMIT 1")
+    // One set-based page: recency is computed per chat, then joined to the
+    // aggregate. The timestamp/id ordering matches the old last-message query.
+    const rows = convoDB.prepare(`
+        WITH scoped AS (
+            SELECT id, user, message, direction, timestamp,
+                ROW_NUMBER() OVER (PARTITION BY user ORDER BY timestamp DESC, id DESC) AS recency
+            FROM conversations
+            WHERE ? = 0 OR timestamp > ?
+        ), summary AS (
+            SELECT user, MAX(timestamp) AS last_ts, COUNT(*) AS message_count
+            FROM scoped GROUP BY user
+        )
+        SELECT s.user, s.last_ts, s.message_count, r.message, r.direction
+        FROM summary s
+        JOIN scoped r ON r.user = s.user AND r.recency = 1
+        ORDER BY s.last_ts DESC LIMIT ?
+    `).all(since, since, limit)
     const result = rows.map(row => {
-        const last = lastStmt.get(row.user, row.last_ts) || {}
         return {
             ...conversationShell(row.user, o.groupNames),
-            preview: String(last.message || ""),
+            preview: String(row.message || ""),
             time: row.last_ts ? new Date(row.last_ts).toISOString() : "",
             timestamp: row.last_ts || 0,
-            direction: last.direction === "in" ? "them" : "you",
+            direction: row.direction === "in" ? "them" : "you",
             messageCount: row.message_count,
             messages: [],
             historyLoaded: false
         }
     })
     return { rows: result, count: result.length, limit, since, logRoot: paths.LOG_CHATS ? "configured" : "missing" }
+}
+
+function parseTailEntries(buffer, start, size, maximumLines) {
+    let completeStart = start
+    if (start > 0) {
+        const firstNewline = buffer.indexOf(10)
+        if (firstNewline < 0) return []
+        buffer = buffer.subarray(firstNewline + 1)
+        completeStart += firstNewline + 1
+    }
+    const entries = []
+    let lineStart = 0
+    for (let i = 0; i <= buffer.length; i++) {
+        if (i !== buffer.length && buffer[i] !== 10) continue
+        let raw = buffer.subarray(lineStart, i)
+        if (raw.length && raw[raw.length - 1] === 13) raw = raw.subarray(0, raw.length - 1)
+        const rawLine = raw.toString("utf8")
+        entries.push({
+            rawLine,
+            line: rawLine.length > MAX_LINE_CHARS ? `${rawLine.slice(0, MAX_LINE_CHARS)}…` : rawLine,
+            offset: completeStart + lineStart
+        })
+        lineStart = i + 1
+    }
+    if (entries.length && entries[entries.length - 1].line === "") entries.pop()
+    return entries.slice(-maximumLines).reverse()
 }
 
 function readTailEntries(file, maximumLines) {
@@ -135,38 +173,57 @@ function readTailEntries(file, maximumLines) {
         const size = fs.fstatSync(fd).size
         const length = Math.min(size, TAIL_READ_BYTES)
         const start = Math.max(0, size - length)
-        let buffer = Buffer.alloc(length)
-        fs.readSync(fd, buffer, 0, length, start)
-        let completeStart = start
-        if (start > 0) {
-            const firstNewline = buffer.indexOf(10)
-            if (firstNewline < 0) { buffer = Buffer.alloc(0); completeStart = size }
-            else {
-                buffer = buffer.subarray(firstNewline + 1)
-                completeStart += firstNewline + 1
-            }
-        }
-        const entries = []
-        let lineStart = 0
-        for (let i = 0; i <= buffer.length; i++) {
-            if (i !== buffer.length && buffer[i] !== 10) continue
-            let raw = buffer.subarray(lineStart, i)
-            if (raw.length && raw[raw.length - 1] === 13) raw = raw.subarray(0, raw.length - 1)
-            const rawLine = raw.toString("utf8")
-            entries.push({
-                rawLine,
-                line: rawLine.length > MAX_LINE_CHARS ? `${rawLine.slice(0, MAX_LINE_CHARS)}…` : rawLine,
-                offset: completeStart + lineStart
-            })
-            lineStart = i + 1
-        }
-        if (entries.length && entries[entries.length - 1].line === "") entries.pop()
-        return entries.slice(-maximumLines).reverse()
+        const buffer = Buffer.alloc(length)
+        const bytesRead = length ? fs.readSync(fd, buffer, 0, length, start) : 0
+        return parseTailEntries(buffer.subarray(0, bytesRead), start, size, maximumLines)
     } catch (err) {
         if (err && err.code === "ENOENT") return []
         throw err
     } finally {
         if (fd !== undefined) { try { fs.closeSync(fd) } catch { } }
+    }
+}
+
+// Only identical in-flight reads share a snapshot. Each caller receives its
+// own entry objects, and the legacy synchronous API remains for compatibility.
+const tailReads = new Map()
+async function readTailEntriesAsync(file, maximumLines) {
+    const key = `${path.resolve(file)}\0${maximumLines}`
+    const existing = tailReads.get(key)
+    if (existing) {
+        const shared = await existing
+        return shared.map(entry => ({ ...entry }))
+    }
+    const operation = (async () => {
+        let handle
+        try {
+            handle = await fs.promises.open(file, "r")
+            const stat = await handle.stat()
+            const size = stat.size
+            const length = Math.min(size, TAIL_READ_BYTES)
+            const start = Math.max(0, size - length)
+            let buffer = Buffer.alloc(length)
+            let bytesRead = 0
+            while (bytesRead < length) {
+                const result = await handle.read(buffer, bytesRead, length - bytesRead, start + bytesRead)
+                if (!result.bytesRead) break
+                bytesRead += result.bytesRead
+            }
+            buffer = buffer.subarray(0, bytesRead)
+            return parseTailEntries(buffer, start, size, maximumLines)
+        } catch (err) {
+            if (err && err.code === "ENOENT") return []
+            throw err
+        } finally {
+            if (handle) { try { await handle.close() } catch { } }
+        }
+    })()
+    tailReads.set(key, operation)
+    try {
+        const entries = await operation
+        return entries.map(entry => ({ ...entry }))
+    } finally {
+        if (tailReads.get(key) === operation) tailReads.delete(key)
     }
 }
 
@@ -218,19 +275,14 @@ function chatLogPath(jid, paths, groupNames) {
     const registered = isGroup && groupNames ? groupNames[jid] : null
     const base = sanitizeFolderName(registered || getNumber(jid))
     const resolved = path.resolve(root, `${base}.txt`)
-    if (resolved !== root && !resolved.startsWith(root + path.sep)) throw codedError("invalid_chat_id")
+    if (!resolved.startsWith(root + path.sep)) throw codedError("invalid_chat_id")
     return resolved
 }
 
-function getChatHistory(convoDB, id, options) {
+function chatHistoryFromEntries(convoDB, jid, limit, file, entries, options) {
     const o = options || {}
-    const jid = decodeChatId(id)
-    const exists = convoDB.prepare("SELECT 1 AS found FROM conversations WHERE user = ? LIMIT 1").get(jid)
-    if (!exists) throw codedError("not_found")
-    const limit = boundedLimit(o.limit, 80, 200)
-    const file = chatLogPath(jid, o.paths || {}, o.groupNames)
     const prefix = `message:${path.basename(file)}`
-    const messages = readTailEntries(file, limit).reverse().map(entry => parseChatLine(entry.line, {
+    const messages = entries.reverse().map(entry => parseChatLine(entry.line, {
         id: sourceId(prefix, entry.offset, entry.rawLine)
     })).filter(Boolean)
     const last = convoDB.prepare("SELECT message, timestamp FROM conversations WHERE user = ? ORDER BY timestamp DESC, id DESC LIMIT 1").get(jid) || {}
@@ -246,6 +298,24 @@ function getChatHistory(convoDB, id, options) {
             historyLoaded: true
         }
     }
+}
+function chatHistoryRequest(convoDB, id, options) {
+    const o = options || {}
+    const jid = decodeChatId(id)
+    const exists = convoDB.prepare("SELECT 1 AS found FROM conversations WHERE user = ? LIMIT 1").get(jid)
+    if (!exists) throw codedError("not_found")
+    const limit = boundedLimit(o.limit, 80, 200)
+    return { o, jid, limit, file: chatLogPath(jid, o.paths || {}, o.groupNames) }
+}
+function getChatHistory(convoDB, id, options) {
+    const request = chatHistoryRequest(convoDB, id, options)
+    return chatHistoryFromEntries(convoDB, request.jid, request.limit, request.file,
+        readTailEntries(request.file, request.limit), request.o)
+}
+async function getChatHistoryAsync(convoDB, id, options) {
+    const request = chatHistoryRequest(convoDB, id, options)
+    const entries = await readTailEntriesAsync(request.file, request.limit)
+    return chatHistoryFromEntries(convoDB, request.jid, request.limit, request.file, entries, request.o)
 }
 
 function logFilePath(paths, name) {
@@ -288,19 +358,24 @@ function parseLogLine(line, fileId, identity) {
     }
 }
 
-function readLog(paths, name, limitValue) {
-    const limit = boundedLimit(limitValue, 500, 500)
-    const fileId = logFileId(name)
+function logResult(name, limit, fileId, entries) {
     const prefix = `log:${name}`
-    const rows = readTailEntries(logFilePath(paths, name), limit).map(entry => parseLogLine(entry.line, fileId, {
+    const rows = entries.map(entry => parseLogLine(entry.line, fileId, {
         id: sourceId(prefix, entry.offset, entry.rawLine)
     }))
     return { file: name, fileId, rows, count: rows.length, limit }
 }
+function readLog(paths, name, limitValue) {
+    const limit = boundedLimit(limitValue, 500, 500)
+    return logResult(name, limit, logFileId(name), readTailEntries(logFilePath(paths, name), limit))
+}
+async function readLogAsync(paths, name, limitValue) {
+    const limit = boundedLimit(limitValue, 500, 500)
+    const entries = await readTailEntriesAsync(logFilePath(paths, name), limit)
+    return logResult(name, limit, logFileId(name), entries)
+}
 
-function readVt(paths, limitValue) {
-    const limit = boundedLimit(limitValue, 200, 500)
-    const entries = readTailEntries(paths.LINKS_LEDGER, Math.min(5000, Math.max(limit * 4, limit)))
+function vtResult(limit, entries) {
     const rows = []
     for (const item of entries) {
         if (rows.length >= limit) break
@@ -323,6 +398,15 @@ function readVt(paths, limitValue) {
     }
     rows.sort((a, b) => Number(b.verdict === "malicious") - Number(a.verdict === "malicious"))
     return { rows, count: rows.length, limit }
+}
+function readVt(paths, limitValue) {
+    const limit = boundedLimit(limitValue, 200, 500)
+    return vtResult(limit, readTailEntries(paths.LINKS_LEDGER, Math.min(5000, Math.max(limit * 4, limit))))
+}
+async function readVtAsync(paths, limitValue) {
+    const limit = boundedLimit(limitValue, 200, 500)
+    const entries = await readTailEntriesAsync(paths.LINKS_LEDGER, Math.min(5000, Math.max(limit * 4, limit)))
+    return vtResult(limit, entries)
 }
 
 function publicChatEvent(event, groupNames) {
@@ -360,13 +444,17 @@ module.exports = {
     conversationShell,
     listChats,
     getChatHistory,
+    getChatHistoryAsync,
     readTail,
     readTailEntries,
+    readTailEntriesAsync,
     sourceId,
     parseChatLine,
     logFilePath,
     parseLogLine,
     readLog,
+    readLogAsync,
     readVt,
+    readVtAsync,
     publicChatEvent
 }

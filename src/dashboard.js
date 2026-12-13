@@ -14,6 +14,7 @@ const STOP_GRACE_MS = 1500
 const DIST_DIR = path.join(__dirname, "dashboard", "dist")
 const JSON_BODY_LIMIT = 64 * 1024
 const TICKET_TTL_MS = 15000
+const STATS_CACHE_MS = 30000
 const MAX_SSE_CLIENTS = 8
 const MAX_SSE_BUFFERED_BYTES = 1024 * 1024
 const EXPECTED_ERROR_STATUS = {
@@ -131,8 +132,7 @@ function readJsonBody(req) {
     return new Promise((resolve, reject) => {
         const declared = Number(req.headers["content-length"] || 0)
         if (declared > JSON_BODY_LIMIT) { req.resume(); reject(codedError("body_too_large", 413)); return }
-        const length = Number(req.headers["content-length"] || 0)
-        if (length > 0) {
+        if (declared > 0) {
             const type = String(req.headers["content-type"] || "").toLowerCase()
             if (!/^application\/json(?:\s*;|\s*$)/.test(type)) { req.resume(); reject(codedError("unsupported_media_type", 415)); return }
         }
@@ -167,7 +167,7 @@ function readJsonBody(req) {
 function onlyFields(body, allowed) {
     for (const key of Object.keys(body || {})) if (!allowed.includes(key)) throw codedError("invalid_input")
 }
-function textValue(value, name, options) {
+function textValue(value, options) {
     const o = options || {}
     if (typeof value !== "string") throw codedError("invalid_input")
     const text = value.trim()
@@ -176,9 +176,9 @@ function textValue(value, name, options) {
     if (o.forbidPipe && text.includes("|")) throw codedError("invalid_input")
     return text
 }
-function optionalText(value, name, options) {
+function optionalText(value, options) {
     if (value === undefined || value === null || value === "") return ""
-    return textValue(value, name, options)
+    return textValue(value, options)
 }
 function boolValue(value) {
     if (typeof value !== "boolean") throw codedError("invalid_input")
@@ -208,13 +208,13 @@ function routeId(text) {
     return id
 }
 function chatIdValue(value, groupOnly) {
-    const id = textValue(value, "chatId", { max: 320, singleToken: true })
+    const id = textValue(value, { max: 320, singleToken: true })
     const pattern = groupOnly ? /^[A-Za-z0-9._-]+@g\.us$/ : /^[A-Za-z0-9._-]+@(c|g)\.us$/
     if (!pattern.test(id)) throw codedError("invalid_input")
     return id
 }
 function timeValue(value) {
-    const text = textValue(value, "time", { max: 5, singleToken: true })
+    const text = textValue(value, { max: 5, singleToken: true })
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(text)) throw codedError("invalid_input")
     return text
 }
@@ -239,7 +239,7 @@ function buildAdminCommand(pathname, body) {
     }
     if (pathname === "/cmd/changet") {
         onlyFields(body, ["target", "seconds"])
-        const target = textValue(body.target, "target", { max: 320, singleToken: true })
+        const target = textValue(body.target, { max: 320, singleToken: true })
         return `!changet ${target} ${numberValue(body.seconds)}`
     }
     if (pathname === "/cmd/misses") {
@@ -249,7 +249,7 @@ function buildAdminCommand(pathname, body) {
     }
     if (pathname === "/lists/blacklist" || pathname === "/lists/learnblock") {
         onlyFields(body, ["target", "action"])
-        const target = textValue(body.target, "target", { max: 320, singleToken: true })
+        const target = textValue(body.target, { max: 320, singleToken: true })
         if (!["add", "remove"].includes(body.action)) throw codedError("invalid_input")
         if (pathname === "/lists/blacklist") return `${body.action === "add" ? "!blacklist" : "!whitelist"} ${target}`
         return `${body.action === "add" ? "!learn_block" : "!learn_allow"} ${target}`
@@ -262,18 +262,18 @@ function buildAdminCommand(pathname, body) {
     }
     if (pathname === "/kb/train") {
         onlyFields(body, ["q", "a"])
-        const q = textValue(body.q, "q", { max: 1000, forbidPipe: true })
-        const a = textValue(body.a, "a", { max: 2000 })
+        const q = textValue(body.q, { max: 1000, forbidPipe: true })
+        const a = textValue(body.a, { max: 2000 })
         return `!train ${q}|${a}`
     }
     if (pathname === "/kb/forget") {
         onlyFields(body, ["q"])
-        return `!forget ${textValue(body.q, "q", { max: 1000 })}`
+        return `!forget ${textValue(body.q, { max: 1000 })}`
     }
     if (pathname === "/kb/correct") {
         onlyFields(body, ["old", "new"])
-        const oldQ = textValue(body.old, "old", { max: 1000, forbidPipe: true })
-        const newA = textValue(body.new, "new", { max: 2000 })
+        const oldQ = textValue(body.old, { max: 1000, forbidPipe: true })
+        const newA = textValue(body.new, { max: 2000 })
         return `!correct ${oldQ}|${newA}`
     }
     if (pathname === "/misses/clear") {
@@ -289,8 +289,8 @@ function buildAdminCommand(pathname, body) {
     if (pathname === "/media/send") {
         onlyFields(body, ["chatId", "filePath", "caption"])
         const chatId = chatIdValue(body.chatId, false)
-        const filePath = textValue(body.filePath, "filePath", { max: 4096, singleToken: true })
-        const caption = optionalText(body.caption, "caption", { max: 1000 })
+        const filePath = textValue(body.filePath, { max: 4096, singleToken: true })
+        const caption = optionalText(body.caption, { max: 1000 })
         return `!sendmedia ${chatId} ${filePath}${caption ? ` ${caption}` : ""}`
     }
     return null
@@ -304,30 +304,61 @@ function requireReadDbs(ctx) {
     if (!ctx.readDbs) throw codedError("read_only_store_unavailable", 503)
     return ctx.readDbs
 }
+function invalidateStats(ctx) { ctx.statsCache = null }
 function statsPayload(ctx) {
-    const readDbs = requireReadDbs(ctx)
     const deps = ctx.deps
     const state = deps.state || {}
-    const settings = state.settings || {}
+    const now = Date.now()
+    const cached = ctx.statsCache
+    const cacheHit = !!cached && now - cached.at < ctx.statsCacheMs
+    if (!cacheHit) {
+        const readDbs = requireReadDbs(ctx)
+        const settings = state.settings || {}
+        ctx.statsCache = {
+            at: now,
+            payload: {
+                ok: true,
+                stats: deps.collectStats(readDbs),
+                digest_text: deps.buildDigestText(),
+                contexts: deps.collectContexts().map(row => ({ ...row, id: data.maskNumber(row.id) })),
+                handoffs: deps.collectHandoffs().map(row => ({ ...row, id: data.maskNumber(row.id) })),
+                lists: {
+                    blacklist: [...(settings.blacklist || [])], learnBlock: [...(settings.learnBlock || [])],
+                    groupWhitelist: [...(settings.groupWhitelist || [])], groupBlacklist: [...(settings.groupBlacklist || [])]
+                }
+            }
+        }
+    }
+    const entry = ctx.statsCache
     return {
-        ok: true,
-        stats: deps.collectStats(readDbs),
-        digest_text: deps.buildDigestText(),
-        contexts: deps.collectContexts().map(row => ({ ...row, id: data.maskNumber(row.id) })),
-        handoffs: deps.collectHandoffs().map(row => ({ ...row, id: data.maskNumber(row.id) })),
-        lists: {
-            blacklist: [...(settings.blacklist || [])], learnBlock: [...(settings.learnBlock || [])],
-            groupWhitelist: [...(settings.groupWhitelist || [])], groupBlacklist: [...(settings.groupBlacklist || [])]
-        },
+        ...entry.payload,
+        // Connection state and server time stay live even on a cache hit.
         client: {
             connected: !!(state.hasEverReady && state.clientActive && state.adminClient),
             ever_ready: !!state.hasEverReady,
             active: state.clientActive !== false
         },
-        server_time: new Date().toISOString()
+        server_time: new Date().toISOString(),
+        stats_cache: {
+            cached: cacheHit,
+            age_ms: Math.max(0, now - entry.at),
+            ttl_ms: ctx.statsCacheMs
+        }
     }
 }
-function remaining(ctx) { return ctx.deps.reviewQueueCount() }
+function remaining(ctx) {
+    if (ctx.deps.reviewQueueCountResult) {
+        const result = ctx.deps.reviewQueueCountResult()
+        return result.ok ? result.value : null
+    }
+    return ctx.deps.reviewQueueCount()
+}
+function remainingPayload(ctx) {
+    const count = remaining(ctx)
+    return count === null
+        ? { remaining: null, remaining_error: "review_store_unavailable" }
+        : { remaining: count }
+}
 async function approveOne(ctx, id) {
     const result = await ctx.deps.approveRowById(id)
     if (result.gone) return { id, ok: false, reason: "not_found" }
@@ -353,24 +384,25 @@ async function handleReview(ctx, req, res, pathname) {
     if (req.method !== "POST") { sendJson(res, 405, { ok: false, error: "method_not_allowed" }); return true }
     const body = await readJsonBody(req)
     const action = singleApprove || batchApprove ? "approve" : "reject"
+    invalidateStats(ctx)
     ctx.deps.logAdminActivity(`[DASHBOARD] review ${action}`)
     if (singleApprove || singleReject) {
         onlyFields(body, [])
         const id = routeId((singleApprove || singleReject)[1])
         const result = action === "approve" ? await approveOne(ctx, id) : await rejectOne(ctx, id)
         ctx.deps.logAdminActivity(`[DASHBOARD] review ${action} id=${id} result=${result.ok ? "ok" : result.reason}`)
-        const left = remaining(ctx)
-        if (!result.ok && result.reason === "not_found") { sendJson(res, 404, { ok: false, error: "not_found", remaining: left }); return true }
+        const left = remainingPayload(ctx)
+        if (!result.ok && result.reason === "not_found") { sendJson(res, 404, { ok: false, error: "not_found", ...left }); return true }
         if (!result.ok && (result.reason === "commit_failed_persistence" || result.reason === "recovery_required")) {
-            sendJson(res, 500, { ok: false, error: result.reason, id, remaining: left })
+            sendJson(res, 500, { ok: false, error: result.reason, id, ...left })
             return true
         }
         if (!result.ok && result.reason === "committed_delete_failed") {
-            sendJson(res, 500, { ok: false, error: result.reason, committed: true, remaining: left })
+            sendJson(res, 500, { ok: false, error: result.reason, committed: true, ...left })
             return true
         }
-        if (!result.ok) { sendJson(res, 409, { ok: false, error: result.reason, remaining: left }); return true }
-        sendJson(res, 200, { ok: true, [action === "approve" ? "approved_id" : "rejected_id"]: id, remaining: left })
+        if (!result.ok) { sendJson(res, 409, { ok: false, error: result.reason, ...left }); return true }
+        sendJson(res, 200, { ok: true, [action === "approve" ? "approved_id" : "rejected_id"]: id, ...left })
         return true
     }
     onlyFields(body, ["ids"])
@@ -386,7 +418,7 @@ async function handleReview(ctx, req, res, pathname) {
         committed: results.filter(row => row.ok || row.committed).length,
         succeeded: results.filter(row => row.ok).length,
         delete_failed: results.filter(row => row.reason === "committed_delete_failed").map(row => row.id),
-        remaining: remaining(ctx)
+        ...remainingPayload(ctx)
     })
     return true
 }
@@ -507,18 +539,18 @@ async function handlePrivate(ctx, req, res, parsed) {
         const id = pathname.slice(7)
         sendJson(res, 200, {
             ok: true,
-            ...data.getChatHistory(requireReadDbs(ctx).convoDB, id, {
+            ...(await data.getChatHistoryAsync(requireReadDbs(ctx).convoDB, id, {
                 paths: ctx.deps.paths, groupNames: groupNames(ctx), limit: parsed.searchParams.get("limit") || undefined
-            })
+            }))
         })
         return
     }
     if (pathname === "/logs" && req.method === "GET") {
-        sendJson(res, 200, { ok: true, ...data.readLog(ctx.deps.paths, parsed.searchParams.get("file") || "", parsed.searchParams.get("limit") || undefined) })
+        sendJson(res, 200, { ok: true, ...(await data.readLogAsync(ctx.deps.paths, parsed.searchParams.get("file") || "", parsed.searchParams.get("limit") || undefined)) })
         return
     }
     if (pathname === "/vt" && req.method === "GET") {
-        sendJson(res, 200, { ok: true, ...data.readVt(ctx.deps.paths, parsed.searchParams.get("limit") || undefined) })
+        sendJson(res, 200, { ok: true, ...(await data.readVtAsync(ctx.deps.paths, parsed.searchParams.get("limit") || undefined)) })
         return
     }
     if (pathname === "/events/ticket") {
@@ -536,6 +568,7 @@ async function handlePrivate(ctx, req, res, parsed) {
         if (command) {
             const result = await ctx.deps.executeDashboardCommand(command, requireReadDbs(ctx))
             if (!result.handled) { sendJson(res, 404, { ok: false, error: "not_found" }); return }
+            invalidateStats(ctx)
             const secret = ctx.getToken()
             sendJson(res, 200, {
                 ok: true,
@@ -593,7 +626,8 @@ function init(opts) {
         ticketTtlMs: typeof o.ticketTtlMs === "number" ? o.ticketTtlMs : TICKET_TTL_MS,
         heartbeatMs: typeof o.heartbeatMs === "number" ? o.heartbeatMs : 20000,
         statsTickMs: typeof o.statsTickMs === "number" ? o.statsTickMs : 10000,
-        deps: o.deps || {}, startedAt: 0, readDbs: null,
+        statsCacheMs: typeof o.statsCacheMs === "number" ? o.statsCacheMs : STATS_CACHE_MS,
+        deps: o.deps || {}, startedAt: 0, readDbs: null, statsCache: null,
         tickets: new Map(), streams: new Set(), listeners: [], timers: []
     }
     const handler = buildHandler(ctx)
@@ -606,7 +640,10 @@ function init(opts) {
     function attachEvents() {
         if (ctx.listeners.length) return
         for (const type of ["chat", "vt", "log:errors", "log:admin", "log:human-needed", "log:misses", "review"]) {
-            const listener = payload => broadcast(ctx, type, payload || {})
+            const listener = payload => {
+                invalidateStats(ctx)
+                broadcast(ctx, type, payload || {})
+            }
             bus.on(type, listener)
             ctx.listeners.push([type, listener])
         }
@@ -629,6 +666,7 @@ function init(opts) {
         for (const res of ctx.streams) { try { res.end() } catch { } }
         ctx.streams.clear()
         ctx.tickets.clear()
+        ctx.statsCache = null
     }
     async function startInternal() {
         if (server) return { started: true, already: true }
@@ -639,7 +677,7 @@ function init(opts) {
             return { started: false, reason: "no_token" }
         }
         const port = Number(getPort())
-        if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
             logError("dashboard", `start skipped — DASHBOARD_PORT is not a valid port (got ${port})`, null)
             console.error(`🎛 Dashboard: DISABLED — DASHBOARD_PORT "${port}" is not a valid port (the bot runs fine without it).`)
             return { started: false, reason: "bad_port" }
@@ -707,7 +745,7 @@ function init(opts) {
 }
 
 module.exports = {
-    init, HOST, STOP_GRACE_MS, DIST_DIR, JSON_BODY_LIMIT, TICKET_TTL_MS, MAX_SSE_BUFFERED_BYTES,
+    init, HOST, STOP_GRACE_MS, DIST_DIR, JSON_BODY_LIMIT, TICKET_TTL_MS, STATS_CACHE_MS, MAX_SSE_BUFFERED_BYTES,
     ADMIN_COMMAND_FORMS, ADMIN_ROUTE_COUNT,
     tokenMatches, extractBearer, buildAdminCommand, writeSse, broadcast
 }

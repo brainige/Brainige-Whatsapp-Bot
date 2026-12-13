@@ -244,6 +244,22 @@ async function main() {
     check("canonicalize preserves Bengali and Devanagari while removing emojis",
         text.canonicalize("কত 😀 क्या") === "কত क्या")
 
+    /* ═══════════ redundant-code cleanup behavior guards ═══════════ */
+    console.log("\n── redundant-code cleanup behavior guards ──")
+    check("extractEmojis keeps every boundary inside the broad Unicode range",
+        text.extractEmojis(String.fromCodePoint(0x1F300, 0x1F600, 0x1F680, 0x1F9FF)).length === 4)
+    check("near-duplicate threshold zero keeps the both-tokenless false case",
+        text.isNearDuplicate("a", "i", 0) === false)
+    check("near-duplicate threshold zero keeps the one-tokenless true case",
+        text.isNearDuplicate("a", "delivery", 0) === true)
+    check("an auxiliary question stays learnable with a nonterminal question mark",
+        text.isQuestionLike("can you help? please") === true)
+    const bnScript = String.fromCodePoint(0x0995)
+    const hiScript = String.fromCodePoint(0x0915)
+    check("repeated script detection is stateless across calls",
+        text.detectLanguage(bnScript) === "bn" && text.detectLanguage(bnScript) === "bn" &&
+        text.detectLanguage(hiScript) === "hi" && text.detectLanguage(hiScript) === "hi")
+
     /* ═══════════ cleanup: leave the project pristine ═══════════ */
     console.log("\n── cleanup ──")
     try { knowledgeDB.prepare("DELETE FROM knowledge WHERE message LIKE '%testf%'").run() } catch { }

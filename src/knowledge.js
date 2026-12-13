@@ -3,24 +3,24 @@
 
 const Filter = require("bad-words")
 const profanity = new Filter()
+const fs = require("fs-extra")
 
 const { PATHS, LLM_LEARN_MAX_HYBRID, saveJSON, LEARN_DIRECT_MIN_COSINE, LEARN_DIRECT_MIN_SHARED_WORDS,
     KB_FULL_SCAN_MAX, KB_CANDIDATE_POOL,
     SEARCH_LEX_COSINE_WEIGHT, SEARCH_LEX_JACCARD_WEIGHT, SEARCH_LEN_NORM_BASE, SEARCH_LEN_NORM_RATIO,
     SEARCH_HYBRID_SEM_WEIGHT, SEARCH_HYBRID_LEX_WEIGHT, SEARCH_CONTEXT_LEX_BOOST, SEARCH_CONTEXT_SEM_BOOST,
     SEARCH_MARGIN_MIN, SEARCH_MARGIN_PENALTY, FUSE_HYBRID_WEIGHT, FUSE_INTENT_WEIGHT,
-    LEARN_ANSWER_RELATED_COSINE, NEAR_DUP_LEXICAL, NEAR_DUP_COSINE } = require("./config")
+    LEARN_ANSWER_RELATED_COSINE, NEAR_DUP_LEXICAL, NEAR_DUP_COSINE, startupProtectKnowledge } = require("./config")
 const state = require("./state")
 const {
     canonicalize, normalize, applyTypoMap, buildVector,
-    cosineLexical, jaccardSim, jaccardSimFromSets, cosineEmbedding,
+    cosineLexical, jaccardSimFromSets, cosineEmbedding,
     embeddingToBuffer, bufferToEmbedding, isNearDuplicate, tokenize, isQuestionLike
 } = require("./text")
 const { logError } = require("./logging")
 const { getEmbedding } = require("./embeddings")
 const { getCachedEmbedding, setCachedEmbedding } = require("./embedCache")
-const { startupProtectKnowledge } = require("./config")
-const { knowledgeDB, reviewAdd } = require("./db")
+const { knowledgeDB, reviewAddResult } = require("./db")
 const { getRecentMessages, getUserProfile } = require("./memory")
 const { debugMode, sha256File } = require("./util")
 
@@ -39,11 +39,9 @@ function serializeKnowledgeJSON(data) {
     return ["{", "\"entries\":[", lines, "]", "}"].join(String.fromCharCode(10))
 }
 function knowledgeBytes() {
-    const fs = require("fs-extra")
     return fs.existsSync(PATHS.KNOWLEDGE) ? fs.readFileSync(PATHS.KNOWLEDGE, "utf8") : null
 }
 function restoreKnowledgeBytes(raw) {
-    const fs = require("fs-extra")
     const tmp = PATHS.KNOWLEDGE + ".rollback.tmp"
     try {
         if (raw === null) {
@@ -70,7 +68,6 @@ function restoreKnowledgeBytes(raw) {
 }
 function saveKnowledgeJSON(data) {
     try {
-        const fs = require("fs-extra")
         const tmp = PATHS.KNOWLEDGE + ".tmp"
         if (fs.existsSync(PATHS.KNOWLEDGE)) {
             try { fs.copySync(PATHS.KNOWLEDGE, PATHS.KNOWLEDGE + ".bak") } catch (e) { logError("knowledge.saveKnowledgeJSON", "knowledge.json .bak copy failed", e, { quiet: true }) }
@@ -94,14 +91,12 @@ function saveKnowledgeJSON(data) {
 let knowledgeStamp = null
 function refreshKnowledgeStamp() {
     try {
-        const fs = require("fs-extra")
         if (!fs.existsSync(PATHS.KNOWLEDGE)) { knowledgeStamp = null; return }
         knowledgeStamp = sha256File(PATHS.KNOWLEDGE)
     } catch (e) { knowledgeStamp = null }
 }
 function knowledgeJsonChanged() {
     try {
-        const fs = require("fs-extra")
         if (!fs.existsSync(PATHS.KNOWLEDGE)) return false
         return knowledgeStamp !== sha256File(PATHS.KNOWLEDGE)
     } catch (e) { return false }
@@ -173,7 +168,6 @@ async function buildKnowledgeDB() {
 
     // Parse the SAME disk snapshot that is hashed, then derive one exact
     // projection for live state, warm verification, and replacement.
-    const fs = require("fs-extra")
     const crypto = require("crypto")
     let fileHashNow = null, metaHash = null, metaCount = null, rowCountNow = null, projection = null
     try {
@@ -345,42 +339,58 @@ function refreshKnowledgeCache() {
     }
 }
 
-async function computeEmbeddingsFor(messages) {
+/* Shared worker for the two public embedding entry points. The rows factory
+   runs only after the model gate, preserving the original DB/input timing.
+   Each row carries its message plus the exact key used by its UPDATE. */
+async function computeEmbeddingRows(rowsOrFactory, options) {
     const modelLoaded = await state.embedReadyPromise
     if (!modelLoaded || !state.embedReady) return
-    console.log(`🔢 Computing embeddings for ${messages.length} entries...`)
+    const rows = typeof rowsOrFactory === "function" ? rowsOrFactory() : rowsOrFactory
+    if (options.skipEmpty && rows.length === 0) return
+    console.log(options.start(rows.length))
 
     // Separate cache-hits (already embedded in a previous run — no model
     // call needed) from entries that genuinely need the model.
     const hits = []
     const misses = []
-    for (const msg of messages) (getCachedEmbedding(msg) ? hits : misses).push(msg)
+    for (const row of rows) (getCachedEmbedding(row.message) ? hits : misses).push(row)
 
-    const updateStmt = knowledgeDB.prepare("UPDATE knowledge SET embedding = ? WHERE message = ?")
+    const updateStmt = knowledgeDB.prepare(`UPDATE knowledge SET embedding = ? WHERE ${options.whereColumn} = ?`)
 
     // Cache hits: write straight to DB.
-    for (const msg of hits) {
-        try { updateStmt.run(embeddingToBuffer(Float32Array.from(getCachedEmbedding(msg))), msg) } catch (e) { logError("knowledge.computeEmbeddingsFor", "cached-embedding DB update failed", e, { quiet: true }) }
+    for (const row of hits) {
+        try { updateStmt.run(embeddingToBuffer(Float32Array.from(getCachedEmbedding(row.message))), row.key) } catch (e) { logError(`knowledge.${options.logLabel}`, "cached-embedding DB update failed", e, { quiet: true }) }
     }
-    if (hits.length > 0) console.log(`  🔁 ${hits.length}/${messages.length} reused from embedding cache`)
+    if (hits.length > 0) console.log(`  🔁 ${hits.length}/${rows.length} reused from embedding cache`)
 
     // Cache misses: actually compute + stash for next restart.
     const BATCH = 10
     for (let i = 0; i < misses.length; i += BATCH) {
         const batch = misses.slice(i, i + BATCH)
-        await Promise.all(batch.map(async msg => {
-            const emb = await getEmbedding(msg)
+        await Promise.all(batch.map(async row => {
+            const emb = await getEmbedding(row.message)
             if (emb) {
-                try { updateStmt.run(embeddingToBuffer(emb), msg) } catch (e) { logError("knowledge.computeEmbeddingsFor", "embedding DB update failed", e, { quiet: true }) }
-                setCachedEmbedding(msg, emb)
-                // (no manual cache seeding needed — getEmbedding caches under
-                //  the v2 full-text key itself; the old 200-char seeding line is gone.)
+                try { updateStmt.run(embeddingToBuffer(emb), row.key) } catch (e) { logError(`knowledge.${options.logLabel}`, "embedding DB update failed", e, { quiet: true }) }
+                setCachedEmbedding(row.message, emb)
             }
         }))
     }
     // No inline flush — the 30s flush timer + shutdown write the file.
     refreshKnowledgeCacheEmbeddings()
-    console.log("✅ Embeddings done.")
+    console.log(options.done)
+}
+
+async function computeEmbeddingsFor(messages) {
+    return computeEmbeddingRows(
+        () => messages.map(message => ({ message, key: message })),
+        {
+            skipEmpty: false,
+            whereColumn: "message",
+            logLabel: "computeEmbeddingsFor",
+            start: count => `🔢 Computing embeddings for ${count} entries...`,
+            done: "✅ Embeddings done."
+        }
+    )
 }
 
 function refreshKnowledgeCacheEmbeddings() {
@@ -392,38 +402,17 @@ function refreshKnowledgeCacheEmbeddings() {
 }
 
 async function computeAllMissingEmbeddings() {
-    const modelLoaded = await state.embedReadyPromise
-    if (!modelLoaded || !state.embedReady) return
-    const rows = knowledgeDB.prepare("SELECT id, message FROM knowledge WHERE embedding IS NULL").all()
-    if (rows.length === 0) return
-    console.log(`🔢 Computing ${rows.length} missing embeddings...`)
-
-    // Same cache-split as computeEmbeddingsFor.
-    const hitRows = []
-    const missRows = []
-    for (const row of rows) (getCachedEmbedding(row.message) ? hitRows : missRows).push(row)
-
-    const updateStmt = knowledgeDB.prepare("UPDATE knowledge SET embedding = ? WHERE id = ?")
-
-    for (const row of hitRows) {
-        try { updateStmt.run(embeddingToBuffer(Float32Array.from(getCachedEmbedding(row.message))), row.id) } catch (e) { logError("knowledge.computeAllMissingEmbeddings", "cached-embedding DB update failed", e, { quiet: true }) }
-    }
-    if (hitRows.length > 0) console.log(`  🔁 ${hitRows.length}/${rows.length} reused from embedding cache`)
-
-    const BATCH = 10
-    for (let i = 0; i < missRows.length; i += BATCH) {
-        const batch = missRows.slice(i, i + BATCH)
-        await Promise.all(batch.map(async row => {
-            const emb = await getEmbedding(row.message)
-            if (emb) {
-                try { updateStmt.run(embeddingToBuffer(emb), row.id) } catch (e) { logError("knowledge.computeAllMissingEmbeddings", "embedding DB update failed", e, { quiet: true }) }
-                setCachedEmbedding(row.message, emb)
-            }
-        }))
-    }
-    // No inline flush — the 30s flush timer + shutdown write the file.
-    refreshKnowledgeCacheEmbeddings()
-    console.log("✅ All embeddings filled.")
+    return computeEmbeddingRows(
+        () => knowledgeDB.prepare("SELECT id, message FROM knowledge WHERE embedding IS NULL").all()
+            .map(row => ({ message: row.message, key: row.id })),
+        {
+            skipEmpty: true,
+            whereColumn: "id",
+            logLabel: "computeAllMissingEmbeddings",
+            start: count => `🔢 Computing ${count} missing embeddings...`,
+            done: "✅ All embeddings filled."
+        }
+    )
 }
 
 /* ── hybrid knowledge search ──
@@ -464,8 +453,9 @@ async function findBestReply(rawMsg, user, opts) {
             contextVec = cachedCtx.vec
             contextEmb = cachedCtx.emb
         } else {
-            contextVec = buildVector(canonicalize(applyTypoMap(contextStr)))
-            contextEmb = await getEmbedding(canonicalize(applyTypoMap(contextStr)))
+            const cleanedContext = canonicalize(applyTypoMap(contextStr))
+            contextVec = buildVector(cleanedContext)
+            contextEmb = await getEmbedding(cleanedContext)
             if (state.contextEmbCache.size > 500) state.contextEmbCache.clear()
             state.contextEmbCache.set(user, { ctx: contextStr, vec: contextVec, emb: contextEmb })
         }
@@ -756,20 +746,23 @@ async function commitKnowledge(q, a) {
 
 /* One review-queue writer, used by every tier that needs human eyes. */
 async function queueForReview(q, a, context) {
-    const res = reviewAdd(normalize(canonicalize(q)).substring(0, 300), a.trim().substring(0, 500), context)
-    if (res && res.deduped) {
+    const outcome = reviewAddResult(normalize(canonicalize(q)).substring(0, 300), a.trim().substring(0, 500), context)
+    if (!outcome.ok) {
+        console.error("🚨 Review queue storage failed — pair NOT queued; check logs/errors.txt.")
+        notifyAdminBatched("Review queue", "🚨 Review DB write failed; one learning pair was not queued. Check logs/errors.txt.")
+        return false
+    }
+    const res = outcome.value
+    if (res.deduped) {
         // The same question is already pending — no second
         // row, no second notification. Still true: the pair IS in the queue.
         console.log(`📥 Already pending review (id ${res.id}) — duplicate not re-queued: "${q.substring(0, 40)}"`)
         return true
     }
-    if (res) {
-        console.log(`📥 QUEUED FOR REVIEW (id ${res.id}): "${q.substring(0, 40)}" → "${a.substring(0, 40)}"`)
-        // Coalesced — one 5-minute summary instead of one message per entry
-        notifyAdminBatched("Review queue", `📥 New entry #${res.id}:\nQ: ${q.substring(0, 80)}\nA: ${a.substring(0, 80)}\nUse !review to see it.`)
-        return true
-    }
-    return false
+    console.log(`📥 QUEUED FOR REVIEW (id ${res.id}): "${q.substring(0, 40)}" → "${a.substring(0, 40)}"`)
+    // Coalesced — one 5-minute summary instead of one message per entry
+    notifyAdminBatched("Review queue", `📥 New entry #${res.id}:\nQ: ${q.substring(0, 80)}\nA: ${a.substring(0, 80)}\nUse !review to see it.`)
+    return true
 }
 
 /* Strong relatedness for direct commits — the answer must be tightly
