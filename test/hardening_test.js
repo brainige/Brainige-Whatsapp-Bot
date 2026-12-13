@@ -89,6 +89,7 @@ async function main() {
 
     const state = require("../src/state")
     const security = require("../src/security")
+    security.vtInitForTests({ minIntervalMs: 1 })
     const { getMediaSizeBytes, downloadedMediaBytes, sanitizeFolderName } = require("../src/util")
     const llm = require("../src/llm")
     const knowledge = require("../src/knowledge")
@@ -132,6 +133,12 @@ async function main() {
     check("trailing comma stripped from the URL", urls[0] === "https://example.com/a")
     urls = security.extractURLs("a.com/x then a.com/x again bit.ly/x")
     check("duplicates collapse (3 mentions → 2 URLs)", urls.length === 2)
+    urls = security.extractURLs("https://example.com:8080/a and https://example.com:80/a")
+    check("different ports remain distinct for scanning", urls.length === 2)
+    urls = security.extractURLs("http://example.com/a and https://example.com/a")
+    check("different schemes remain distinct for scanning", urls.length === 2)
+    urls = security.extractURLs("https://example.com/a#one and https://example.com/a#two")
+    check("different fragments remain distinct for scanning", urls.length === 2)
     urls = security.extractURLs("www.c.com/z and c.com/z")
     check("www.c.com ≡ c.com dedupe to one URL", urls.length === 1)
     check("www. without scheme now parses as a URL (used to crash new URL)",
@@ -142,6 +149,12 @@ async function main() {
     check("no false positive on filenames", security.extractURLs("send photo.jpg and doc.pdf and memo.docx").length === 0)
     check("no false positive on plain numbers", security.extractURLs("it costs 3.5 out of 10").length === 0)
     check("an e-mail address is not a link", security.extractURLs("mail me at bob@example.com").length === 0)
+    urls = security.extractURLs("see https://user@evil.com/phish now")
+    check("a userinfo URL keeps its real destination host", urls.length === 1 && security.getHostname(urls[0]) === "evil.com")
+    check("userinfo is removed before scanning and ledgering", urls.length === 1 && urls[0] === "https://evil.com/phish")
+    urls = security.extractURLs("see https://user:secret@evil.com/phish now")
+    check("URL passwords are removed before scanning and ledgering", urls.length === 1 && urls[0] === "https://evil.com/phish" && !urls[0].includes("secret"))
+    check("stripURLs removes a complete userinfo URL", security.stripURLs("go https://user:secret@evil.com/phish now").replace(/\s+/g, " ").trim() === "go now")
     check("empty text → no URLs", security.extractURLs("").length === 0)
     check("stripURLs removes the bare link text", security.stripURLs("go bit.ly/x now").replace(/\s+/g, " ").trim() === "go now")
 
@@ -297,10 +310,78 @@ async function main() {
             state.vtBucket.nextAllowedAt = savedNextAllowedAt
             state.vtBucket.waiters = savedWaiters
             security.vtInitForTests({ minIntervalMs: 20000 })
-        }
-    }
+                    }
+                }
 
-    /* P0 F-01: local queue saturation must not look like a safe VT verdict. */
+                /* S-03: one token per HTTP request; only completed analyses can be safe. */
+                {
+                    const axios = require("axios")
+        const origPost = axios.post
+        const origGet = axios.get
+        const previousNextAllowedAt = state.vtBucket.nextAllowedAt
+        const previousWaiters = state.vtBucket.waiters
+        const previousAdminClient = state.adminClient
+        const incompleteNotices = []
+        const makeReport = status => ({
+            data: { data: { attributes: { status, stats: { malicious: 0, suspicious: 0 } } } }
+        })
+        const resetLimiter = () => {
+            state.vtBucket.nextAllowedAt = 0
+            state.vtBucket.waiters = 0
+        }
+        try {
+            state.adminClient = {
+                getChatById: async () => ({
+                    sendMessage: async text => { incompleteNotices.push(text); return {} }
+                })
+            }
+            let postCalls = 0
+            let getCalls = 0
+            axios.post = async () => { postCalls++; return { data: { data: { id: "testg-queued" } } } }
+            axios.get = async () => { getCalls++; return makeReport("queued") }
+            resetLimiter()
+            const queuedURL = "https://testg-queued.example.com/x"
+            const queued = await security.checkURLDetailed(queuedURL, "testg", TEST_USER, null, "dm", "")
+            check("an unfinished analysis is not_checked and fails open without claiming safe",
+                queued.allow === true && queued.verdict === "not_checked" && queued.reason === "vt_incomplete")
+            check("analysis polling is bounded and an unfinished result is never cached safe",
+                postCalls === 1 && getCalls === 2 && !state.urlCache.has(queuedURL))
+            await sleep(0)
+            check("an unfinished analysis immediately notifies the owner",
+                incompleteNotices.some(text => text.includes("did not complete") && text.includes("not_checked")))
+
+            postCalls = 0
+            getCalls = 0
+            axios.get = async () => { getCalls++; return makeReport(getCalls === 2 ? "completed" : "queued") }
+            resetLimiter()
+            const completedURL = "https://testg-completed.example.com/x"
+            const completed = await security.checkURLDetailed(completedURL, "testg", TEST_USER, null, "dm", "")
+            check("a later completed analysis is safe without a second URL submission",
+                completed.allow === true && completed.verdict === "safe" && postCalls === 1 && getCalls === 2)
+            check("a completed safe analysis is eligible for the verdict cache",
+                state.urlCache.get(completedURL) && state.urlCache.get(completedURL).safe === true)
+
+            postCalls = 0
+            getCalls = 0
+            axios.get = async () => { getCalls++; return makeReport("completed") }
+            security.vtInitForTests({ minIntervalMs: 10 })
+            const scheduledFrom = Date.now()
+            state.vtBucket.nextAllowedAt = scheduledFrom
+            state.vtBucket.waiters = 0
+            await security.checkURLDetailed("https://testg-quota.example.com/x", "testg", TEST_USER, null, "dm", "")
+            check("the POST and GET each consume their own scheduled VT slot",
+                postCalls === 1 && getCalls === 1 && state.vtBucket.nextAllowedAt >= scheduledFrom + 20)
+        } finally {
+            axios.post = origPost
+            axios.get = origGet
+            state.vtBucket.nextAllowedAt = previousNextAllowedAt
+            state.vtBucket.waiters = previousWaiters
+            state.adminClient = previousAdminClient
+            security.vtInitForTests({ minIntervalMs: 1 })
+                    }
+                }
+
+                /* P0 F-01: local queue saturation must not look like a safe VT verdict. */
     {
         const previousNextAllowedAt = state.vtBucket.nextAllowedAt
         const previousWaiters = state.vtBucket.waiters

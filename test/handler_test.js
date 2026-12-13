@@ -110,6 +110,23 @@ async function main() {
     check("human_needed log has unsafe_link entry", hnLog.includes("unsafe_link"))
     check("digest counted unsafe_link", (state.settings.digestState.hnCategories || {}).unsafe_link >= 1)
 
+    // ── NS-01: a userinfo URL must reach the real link-safety path ──
+    const checkedUserinfoUrls = []
+    const hnBeforeUserinfo = fs.readFileSync(PATHS.LOG_HN, "utf8")
+    detailedUrlVerdict = async (...args) => {
+        checkedUserinfoUrls.push(args)
+        return { allow: false, verdict: "malicious", reason: "virustotal" }
+    }
+    await handler.onMessage({
+        ...fakeMessage,
+        id: { _serialized: "TEST_MSG_USERINFO_UNSAFE" },
+        body: "check https://user@evil.com/phish now"
+    })
+    check("a userinfo link reaches the detailed safety checker once", checkedUserinfoUrls.length === 1)
+    check("the checker receives the sanitized real destination", checkedUserinfoUrls.length === 1 && checkedUserinfoUrls[0][0] === "https://evil.com/phish")
+    const hnAfterUserinfo = fs.readFileSync(PATHS.LOG_HN, "utf8")
+    check("an unsafe userinfo link is stopped and logged", replies.length === 0 && hnAfterUserinfo.slice(hnBeforeUserinfo.length).includes("unsafe_link"))
+
     // ── P0 F-01: queue-full unchecked links stop before the reply engine ──
     console.log("── VT queue-full link → human review, no automatic reply ──")
     const queueReplies = []

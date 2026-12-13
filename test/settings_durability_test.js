@@ -24,6 +24,7 @@ const COMMANDS = [
     { name: "group block", command: "!group_block group@g.us", setup: s => { s.settings.groupWhitelist = ["group@g.us"] }, verify: s => s.settings.groupBlacklist.includes("group@g.us") && !s.settings.groupWhitelist.includes("group@g.us") },
     { name: "global pause duration", command: "!changet global 300", verify: s => s.settings.globalPauseDuration === 300 },
     { name: "custom pause duration", command: "!changet 123@c.us 120", verify: s => s.settings.customPauseDurations["123@c.us"] === 120 },
+    { name: "zero custom pause duration", command: "!changet 123@c.us 0", verify: s => s.settings.customPauseDurations["123@c.us"] === 0 },
     { name: "DND set", command: "!dnd_set 23:00 07:00", verify: s => s.settings.dndSchedule.enabled === true && s.settings.dndSchedule.start === "23:00" && s.settings.dndSchedule.end === "07:00" },
     { name: "DND off", command: "!dnd_off", setup: s => { s.settings.dndSchedule = { enabled: true, start: "22:00", end: "06:00" } }, verify: s => s.settings.dndSchedule.enabled === false && s.settings.dndSchedule.start === "22:00" && s.settings.dndSchedule.end === "06:00" },
     { name: "debug on", command: "!debug on", verify: s => s.settings.debug === true },
@@ -259,6 +260,49 @@ async function main() {
         assert.equal(legacyPauseSaveCalls, 1)
         assert.equal(state.globalPauseUntil, 234567)
         assert.equal(state.settings.globalPauseUntil, 234567)
+    })
+
+    await testAsync("zero custom pause duration is honored", () => {
+        resetFixture()
+        state.settings.customPauseDurations["123@c.us"] = 0
+        assert.equal(pause.getPauseDuration("123@c.us"), 0)
+    })
+
+    await testAsync("zero custom pause never creates a pause entry or logs a pause", () => {
+        resetFixture()
+        state.settings.customPauseDurations["123@c.us"] = 0
+        state.pauseMap.clear()
+        pause.setPauseNamesForTests(["utsab"])
+        const lines = []
+        const originalLog = console.log
+        let triggered
+        let pauseEntryCreated
+        try {
+            console.log = (...args) => lines.push(args.join(" "))
+            triggered = pause.checkAndTriggerPause("123@c.us", "utsab?")
+            pauseEntryCreated = state.pauseMap.has("123@c.us")
+        } finally {
+            console.log = originalLog
+            pause.setPauseNamesForTests(null)
+            state.pauseMap.clear()
+        }
+        assert.equal(triggered, false)
+        assert.equal(pauseEntryCreated, false)
+        assert.equal(lines.some(line => line.includes("Replies paused")), false)
+    })
+
+    await testAsync("custom pause durations reject invalid and inherited values", () => {
+        resetFixture()
+        state.settings.customPauseDurations["123@c.us"] = 2.5
+        assert.equal(pause.getPauseDuration("123@c.us"), 2500)
+        assert.equal(pause.getPauseDuration("missing@c.us"), 60000)
+        for (const invalid of [NaN, Infinity, -1, null, "bad"]) {
+            state.settings.customPauseDurations["123@c.us"] = invalid
+            assert.equal(pause.getPauseDuration("123@c.us"), 60000)
+        }
+        state.settings.customPauseDurations = Object.create({ "123@c.us": 15 })
+        assert.equal(pause.getPauseDuration("123@c.us"), 60000)
+        state.pauseMap.clear()
     })
 
     await testAsync("an unrelated unsaved digest counter survives admin rollback", async () => {
