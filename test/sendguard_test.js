@@ -71,7 +71,12 @@ async function main() {
     knowledge.init({ notifyAdmin: () => { }, notifyAdminBatched: () => { } })
     const { knowledgeDB, reviewDB, convoDB } = require("../src/db")
     let snapNotifications = null
-    try { snapNotifications = convoDB.prepare("SELECT id, category, text, ts FROM notification_queue").all() } catch { }
+    try {
+        snapNotifications = convoDB.prepare("SELECT id, category, text, ts FROM notification_queue").all()
+        // Exact delivery-count checks need a controlled empty starting queue.
+        // The existing cleanup deletes test rows and restores this snapshot.
+        convoDB.prepare("DELETE FROM notification_queue").run()
+    } catch { }
     const handler = require("../src/handler")
     const tracking = require("../src/tracking")
 
@@ -290,7 +295,7 @@ async function main() {
     const origPost = axios.post
     const origGet = axios.get
     axios.post = async () => ({ data: { data: { id: "testh" } } })
-    axios.get = async () => ({ data: { data: { attributes: { stats: { malicious: 0, suspicious: 0 } } } } })
+    axios.get = async () => ({ data: { data: { attributes: { status: "completed", stats: { malicious: 0, suspicious: 0 } } } } })
     const safeScan = await security.checkURL("https://testh-unknown.example.org/x", "testh", TEST_USER, null, "dm", "")
     check("fresh-scan SAFE: allowed, NOT notified immediately (goes to the batch)", safeScan === true && notices.length === 0)
     notify.flushPending()
@@ -298,7 +303,7 @@ async function main() {
     check("fresh-scan SAFE appears in the batch summary", notices.some(n => n.includes("Safe link scans")))
 
     notices.length = 0
-    axios.get = async () => ({ data: { data: { attributes: { stats: { malicious: 2, suspicious: 1 } } } } })
+    axios.get = async () => ({ data: { data: { attributes: { status: "completed", stats: { malicious: 2, suspicious: 1 } } } } })
     const unsafeScan = await security.checkURL("https://testh-unknown2.example.org/y", "testh", TEST_USER, null, "dm", "")
     check("fresh UNSAFE: reply blocked (false)", unsafeScan === false)
     check("fresh UNSAFE: IMMEDIATE admin notification (never existed before)", notices.length === 1 && notices[0].includes("UNSAFE"))
@@ -313,7 +318,7 @@ async function main() {
     state.urlCache.set(caseLowerURL, { safe: true, time: Date.now() })
     let casePostCount = 0
     axios.post = async () => { casePostCount++; return { data: { data: { id: "testh-case" } } } }
-    axios.get = async () => ({ data: { data: { attributes: { stats: { malicious: 1, suspicious: 0 } } } } })
+    axios.get = async () => ({ data: { data: { attributes: { status: "completed", stats: { malicious: 1, suspicious: 0 } } } } })
     const caseDistinctVerdict = await security.checkURL(caseUpperURL, "testh", TEST_USER, null, "dm", "")
     check("a cached verdict for /good is never reused for the distinct /Good resource",
         casePostCount === 1 && caseDistinctVerdict === false)

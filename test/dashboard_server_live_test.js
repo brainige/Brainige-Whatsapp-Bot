@@ -47,6 +47,26 @@ function request(port, pathname, options = {}) {
         req.end()
     })
 }
+function chunkedRequest(port, pathname, body, contentType) {
+    const headers = { Authorization: `Bearer ${TOKEN}` }
+    if (contentType !== undefined) headers["Content-Type"] = contentType
+    return new Promise((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port, path: pathname, method: "POST", headers, agent: false }, res => {
+            let text = ""
+            res.setEncoding("utf8")
+            res.on("data", chunk => { text += chunk })
+            res.on("end", () => {
+                let json = null
+                try { json = JSON.parse(text) } catch { }
+                resolve({ status: res.statusCode, json, body: text })
+            })
+        })
+        req.on("error", reject)
+        req.setTimeout(4000, () => req.destroy(new Error("request timeout")))
+        req.write(body)
+        req.end()
+    })
+}
 function splitJsonRequest(port, pathname, payload) {
     const body = Buffer.from(JSON.stringify(payload), "utf8")
     const emoji = Buffer.from("😀")
@@ -191,6 +211,33 @@ async function main() {
             assert.equal((await request(port, "/stats", { method: "POST", json: {} })).status, 405)
             assert.equal((await request(port, "/cmd/learning", { method: "POST", body: "{bad" })).status, 400)
             assert.equal((await request(port, "/cmd/learning", { method: "POST", body: "x".repeat(70000) })).status, 413)
+        })
+        await testAsync("chunked mutations require JSON Content-Type before any state change", async () => {
+            const body = JSON.stringify({ on: true })
+            const valid = await chunkedRequest(port, "/cmd/learning", body, "application/json; charset=utf-8")
+            assert.equal(valid.status, 200)
+            assert.equal(state.settings.learning, true)
+
+            state.settings.learning = false
+            const missing = await chunkedRequest(port, "/cmd/learning", body)
+            const learningAfterMissing = state.settings.learning
+            const wrong = await chunkedRequest(port, "/cmd/learning", body, "text/plain")
+            const learningAfterWrong = state.settings.learning
+            assert.deepEqual({
+                missingStatus: missing.status,
+                missingError: missing.json && missing.json.error,
+                learningAfterMissing,
+                wrongStatus: wrong.status,
+                wrongError: wrong.json && wrong.json.error,
+                learningAfterWrong
+            }, {
+                missingStatus: 415,
+                missingError: "unsupported_media_type",
+                learningAfterMissing: false,
+                wrongStatus: 415,
+                wrongError: "unsupported_media_type",
+                learningAfterWrong: false
+            })
         })
         await testAsync("every read-only GET leaves the source databases byte-identical", async () => {
             const files = [config.PATHS.CONVO_DB, config.PATHS.REVIEW_DB, config.PATHS.KNOW_DB]

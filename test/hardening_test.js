@@ -89,6 +89,7 @@ async function main() {
 
     const state = require("../src/state")
     const security = require("../src/security")
+    security.vtInitForTests({ minIntervalMs: 1 })
     const { getMediaSizeBytes, downloadedMediaBytes, sanitizeFolderName } = require("../src/util")
     const llm = require("../src/llm")
     const knowledge = require("../src/knowledge")
@@ -253,6 +254,74 @@ async function main() {
             postOpts.length >= 3 && postOpts.every(o => o && o.timeout === 8000))
         check("VT GET (report fetch) carries timeout: 8000 on every attempt",
             getOpts.length >= 3 && getOpts.every(o => o && o.timeout === 8000))
+    }
+
+    /* S-03: one token per HTTP request; only completed analyses can be safe. */
+    {
+        const axios = require("axios")
+        const origPost = axios.post
+        const origGet = axios.get
+        const previousNextAllowedAt = state.vtBucket.nextAllowedAt
+        const previousWaiters = state.vtBucket.waiters
+        const previousAdminClient = state.adminClient
+        const incompleteNotices = []
+        const makeReport = status => ({
+            data: { data: { attributes: { status, stats: { malicious: 0, suspicious: 0 } } } }
+        })
+        const resetLimiter = () => {
+            state.vtBucket.nextAllowedAt = 0
+            state.vtBucket.waiters = 0
+        }
+        try {
+            state.adminClient = {
+                getChatById: async () => ({
+                    sendMessage: async text => { incompleteNotices.push(text); return {} }
+                })
+            }
+            let postCalls = 0
+            let getCalls = 0
+            axios.post = async () => { postCalls++; return { data: { data: { id: "testg-queued" } } } }
+            axios.get = async () => { getCalls++; return makeReport("queued") }
+            resetLimiter()
+            const queuedURL = "https://testg-queued.example.com/x"
+            const queued = await security.checkURLDetailed(queuedURL, "testg", TEST_USER, null, "dm", "")
+            check("an unfinished analysis is not_checked and fails open without claiming safe",
+                queued.allow === true && queued.verdict === "not_checked" && queued.reason === "vt_incomplete")
+            check("analysis polling is bounded and an unfinished result is never cached safe",
+                postCalls === 1 && getCalls === 2 && !state.urlCache.has(queuedURL))
+            await sleep(0)
+            check("an unfinished analysis immediately notifies the owner",
+                incompleteNotices.some(text => text.includes("did not complete") && text.includes("not_checked")))
+
+            postCalls = 0
+            getCalls = 0
+            axios.get = async () => { getCalls++; return makeReport(getCalls === 2 ? "completed" : "queued") }
+            resetLimiter()
+            const completedURL = "https://testg-completed.example.com/x"
+            const completed = await security.checkURLDetailed(completedURL, "testg", TEST_USER, null, "dm", "")
+            check("a later completed analysis is safe without a second URL submission",
+                completed.allow === true && completed.verdict === "safe" && postCalls === 1 && getCalls === 2)
+            check("a completed safe analysis is eligible for the verdict cache",
+                state.urlCache.get(completedURL) && state.urlCache.get(completedURL).safe === true)
+
+            postCalls = 0
+            getCalls = 0
+            axios.get = async () => { getCalls++; return makeReport("completed") }
+            security.vtInitForTests({ minIntervalMs: 10 })
+            const scheduledFrom = Date.now()
+            state.vtBucket.nextAllowedAt = scheduledFrom
+            state.vtBucket.waiters = 0
+            await security.checkURLDetailed("https://testg-quota.example.com/x", "testg", TEST_USER, null, "dm", "")
+            check("the POST and GET each consume their own scheduled VT slot",
+                postCalls === 1 && getCalls === 1 && state.vtBucket.nextAllowedAt >= scheduledFrom + 20)
+        } finally {
+            axios.post = origPost
+            axios.get = origGet
+            state.vtBucket.nextAllowedAt = previousNextAllowedAt
+            state.vtBucket.waiters = previousWaiters
+            state.adminClient = previousAdminClient
+            security.vtInitForTests({ minIntervalMs: 1 })
+        }
     }
 
     /* P0 F-01: local queue saturation must not look like a safe VT verdict. */

@@ -27,6 +27,7 @@ const vtBucket = state.vtBucket
    live in the first few hundred characters, and this keeps one huge
    spam message from blocking the single Node event loop. The handler
    tells the owner when a message crossed this budget. */
+const VT_ANALYSIS_MAX_POLLS = 2
 const URL_SCAN_MAX_CHARS = 4000
 
 /* A REAL rate limiter, free-tier safe: outbound VirusTotal calls are strictly
@@ -263,8 +264,7 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
         state.urlCache.delete(cacheKey)
     }
 
-    const vtSlot = await vtAcquire()
-    if (!vtSlot) {
+    const queueFullResult = () => {
         /* The bounded wait queue is full — this link is NOT scanned.
            Ledger it and tell the owner immediately (never silent). */
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
@@ -275,18 +275,34 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
     const MAX_RETRIES = 3
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         try {
+            const postSlot = await vtAcquire()
+            if (!postSlot) return queueFullResult()
             const res = await axios.post(
                 "https://www.virustotal.com/api/v3/urls",
                 new URLSearchParams({ url }),
                 { headers: { "x-apikey": VT_API_KEY, "content-type": "application/x-www-form-urlencoded" }, timeout: VT_TIMEOUT_MS }
             )
             const id = res.data.data.id
-            await sleep(2000)
-            const report = await axios.get(
-                `https://www.virustotal.com/api/v3/analyses/${id}`,
-                { headers: { "x-apikey": VT_API_KEY }, timeout: VT_TIMEOUT_MS }
-            )
-            const stats = report.data.data.attributes.stats
+            let attributes = null
+            // VT documents queued/in-progress stats as empty/partial. Poll only
+            // the completed analysis for a verdict; the limiter spaces each GET.
+            // https://docs.virustotal.com/reference/analyses-object
+            for (let poll = 1; poll <= VT_ANALYSIS_MAX_POLLS; poll++) {
+                const reportSlot = await vtAcquire()
+                if (!reportSlot) return queueFullResult()
+                const report = await axios.get(
+                    `https://www.virustotal.com/api/v3/analyses/${id}`,
+                    { headers: { "x-apikey": VT_API_KEY }, timeout: VT_TIMEOUT_MS }
+                )
+                attributes = report.data.data.attributes
+                if (attributes.status === "completed") break
+            }
+            if (!attributes || attributes.status !== "completed") {
+                appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
+                notifyAdmin(`⚠️ VirusTotal analysis did not complete after ${VT_ANALYSIS_MAX_POLLS} polls (not_checked; fail-open):\n${url}\nIt was allowed through without a safe verdict.`)
+                return { allow: true, verdict: "not_checked", reason: "vt_incomplete" }
+            }
+            const stats = attributes.stats
             const safe = !(stats.malicious >= 1 || stats.suspicious > 0)
             if (state.urlCache.size >= URL_CACHE_MAX) state.urlCache.delete(state.urlCache.keys().next().value)
             state.urlCache.set(cacheKey, { safe, time: Date.now() })
