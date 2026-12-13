@@ -1,0 +1,33 @@
+{
+  "printWidth": 120,
+  "tabWidth": 4,
+  "singleQuote": false,
+  "semi": true,
+  "endOfLine": "lf",
+  "proseWrap": "preserve",
+  "trailingComma": "all",
+  "bracketSpacing": true,
+  "arrowParens": "always",
+  "embeddedLanguageFormatting": "auto",
+  "overrides": [
+    {
+      "files": [
+        "src/dashboard/web/**/*",
+        "test/dashboard_frontend*",
+        "test/helpers/*.mjs",
+        "test/browser_network_guard_test.mjs"
+      ],
+      "options": {
+        "tabWidth": 2,
+        "singleQuote": true,
+        "semi": false
+      }
+    },
+    {
+      "files": ["*.json", "*.md", "*.yml", "*.yaml"],
+      "options": {
+        "tabWidth": 2
+      }
+    }
+  ]
+}

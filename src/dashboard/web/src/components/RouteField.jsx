@@ -278,7 +278,7 @@ export default function RouteField({ live, paused }) {
     // devicePixelRatio can change with the CSS size unchanged (zoom, display move).
     // A listener is armed for the CURRENT ratio; when it fires, the old query is
     // dropped and a fresh one armed for the new ratio, so exactly one is live.
-    let dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+    let dprQuery = null
     let dprListenerAttached = false
     const armDprListener = () => {
       if (dprQuery) dprQuery.removeEventListener('change', onDprChange)
@@ -359,7 +359,7 @@ export default function RouteField({ live, paused }) {
         <div className="route-node-layer">
           <div className="route-readout" aria-live="polite">
             <span>{active?.label}</span>
-            <p>{activeRoutes.length} sample paths. Choose a node to inspect its sample paths.</p>
+            <p>{activeRoutes.length} message routes. Choose a node to inspect its message routes.</p>
           </div>
           {layout.nodes.map((node, index) => (
             <button
@@ -379,7 +379,7 @@ export default function RouteField({ live, paused }) {
               <span>{node.shortLabel}</span>
             </button>
           ))}
-          <ul className="visually-hidden" aria-label={`${active?.label ?? 'Selected node'} sample message routes`}>
+          <ul className="visually-hidden" aria-label={`${active?.label ?? 'Selected node'} message routes`}>
             {activeRoutes.map((route) => <li key={route.id}>{route.label}</li>)}
           </ul>
         </div>,

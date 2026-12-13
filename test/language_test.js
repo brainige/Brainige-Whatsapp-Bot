@@ -50,6 +50,7 @@ function restoreFile(p, content) {
 
 async function main() {
     const { PATHS, LLM_DONT_KNOW, LLM_DONT_KNOW_BN, LLM_DONT_KNOW_HI } = require("../src/config")
+    const { MISSES_LOG } = require("../src/misses")
     const { detectLanguage, detectIntent } = require("../src/text")
     const { buildSystemPrompt, HUMAN_FLAG_SENTINEL } = require("../src/llm")
     const axios = require("axios")
@@ -67,6 +68,7 @@ async function main() {
     const snapSettings = snapshotFile(PATHS.SETTINGS)
     const snapSettingsBak = snapshotFile(PATHS.SETTINGS + ".bak")
     const snapProcessedIds = snapshotFile(PATHS.PROCESSED_IDS)
+    const snapMisses = snapshotFile(MISSES_LOG)
     const snapChatLog = snapshotFile("./logs/chats/0000000000.txt")
     const snapLlmCtx = snapshotFile("./llm_context/chats/0000000000.txt")
 
@@ -238,6 +240,8 @@ async function main() {
         } catch { }
     }
 
+    restoreFile(MISSES_LOG, snapMisses)
+    check("misses.txt restored to its pre-run state", snapshotFile(MISSES_LOG) === snapMisses)
     check("cleanup done (files restored, test rows removed)", true)
 
     console.log("\n═══════════════════════════════")

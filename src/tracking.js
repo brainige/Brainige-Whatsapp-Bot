@@ -15,6 +15,8 @@ const state = require("./state")
 const { LAST_MSG_TTL, PATHS, PROCESSED_ID_MAX_AGE_MS, PROCESSED_ID_HARD_CAP, PROCESSED_ID_COMPACT_AT, BOT_SENT_ID_TTL_MS } = require("./config")
 const { logError } = require("./logging")
 
+const BOT_SENT_TEXT_TTL_MS = 10000
+
 let processedOrder = []   // [{id, ts}] in insertion order (mirrors the jsonl file)
 let compactPending = false
 let appendChain = Promise.resolve()
@@ -39,6 +41,27 @@ function markProcessed(id) {
     }
 }
 
+async function unmarkProcessed(id) {
+    if (!id) return true
+    state.processed.delete(id)
+    processedOrder = processedOrder.filter(e => e.id !== id)
+    // Serialize the tombstone with appends/compaction. A prior compaction can
+    // finish first, so remove the ID again before recording the failed state.
+    const run = appendChain.then(async () => {
+        state.processed.delete(id)
+        processedOrder = processedOrder.filter(e => e.id !== id)
+        await fs.promises.appendFile(PATHS.PROCESSED_IDS, `${Date.now()} FAILED ${id}\n`)
+    })
+    appendChain = run
+    try {
+        await run
+        return true
+    } catch (e) {
+        logError("tracking.unmarkProcessed", "processed-ID failure tombstone could not be saved", e)
+        return false
+    }
+}
+
 function loadProcessedIds() {
     try {
         if (!fs.existsSync(PATHS.PROCESSED_IDS)) {
@@ -47,14 +70,21 @@ function loadProcessedIds() {
         }
         const cutoff = Date.now() - PROCESSED_ID_MAX_AGE_MS
         const raw = fs.readFileSync(PATHS.PROCESSED_IDS, "utf8")
-        const keep = []
+        const latest = new Map()
         for (const line of raw.split("\n")) {
             const m = line.match(/^(\d+)\s+(\S+)$/)
-            if (!m) continue
-            const ts = Number(m[1])
-            if (!Number.isFinite(ts) || ts < cutoff) continue
-            keep.push({ id: m[2], ts })
+            if (m) {
+                const ts = Number(m[1])
+                if (!Number.isFinite(ts) || ts < cutoff) continue
+                // Delete+set moves a repeated ID to its latest file position.
+                latest.delete(m[2])
+                latest.set(m[2], { id: m[2], ts })
+                continue
+            }
+            const failed = line.match(/^(\d+)\s+FAILED\s+(\S+)$/)
+            if (failed) latest.delete(failed[2])
         }
+        const keep = [...latest.values()]
         const trimmed = keep.slice(-PROCESSED_ID_HARD_CAP)
         state.processed = new Set(trimmed.map(e => e.id))
         processedOrder = trimmed
@@ -132,13 +162,13 @@ function _resetProcessedForTests() {
 
 function preRegisterBotText(replyText) {
     if (!replyText) return
-    state.botSentTexts.set(replyText.trim(), Date.now() + 10000)
+    state.botSentTexts.set(replyText.trim(), Date.now() + BOT_SENT_TEXT_TTL_MS)
 }
 
 function trackBotReply(sentMsg, replyText) {
     if (sentMsg && sentMsg.id) state.botSentIds.set(sentMsg.id._serialized, Date.now() + BOT_SENT_ID_TTL_MS)   // Map id→expiry (was an unswept Set)
     if (replyText) {
-        state.botSentTexts.set(replyText.trim(), Date.now() + 10000)
+        state.botSentTexts.set(replyText.trim(), Date.now() + BOT_SENT_TEXT_TTL_MS)
     }
 }
 
@@ -171,7 +201,7 @@ function setLastMessage(jid, msg) {
 }
 
 module.exports = {
-    markProcessed, loadProcessedIds, compactProcessedIds, flushProcessedIdsSync, _resetProcessedForTests,
+    markProcessed, unmarkProcessed, loadProcessedIds, compactProcessedIds, flushProcessedIdsSync, _resetProcessedForTests,
     preRegisterBotText, trackBotReply, isBotSentText, startBotTextSweeper, sweepBotSentTracking,
     getLastMessage, setLastMessage
 }

@@ -14,6 +14,7 @@
 const path = require("path")
 const fs = require("fs-extra")
 const { execFileSync } = require("child_process")
+const { snapshotPrestartBackups, restorePrestartBackups } = require("./helpers/prestartBackups")
 
 process.env.ADMIN = "smoketest_admin@c.us"
 process.env.VT_API_KEY = ""
@@ -50,6 +51,7 @@ function main() {
     const snapKnowDB      = snapshotBinaryFile(path.join(MEM, "knowledge.db"))
     const snapKnowDBWal   = snapshotBinaryFile(path.join(MEM, "knowledge.db-wal"))
     const snapKnowDBShm   = snapshotBinaryFile(path.join(MEM, "knowledge.db-shm"))
+    const snapBackups     = snapshotPrestartBackups(BAK)
 
     // clean slate for observable side-effects
     for (const f of fs.readdirSync(BAK).filter(f => f.startsWith("knowledge_prestart_"))) fs.removeSync(path.join(BAK, f))
@@ -106,7 +108,7 @@ function main() {
         restoreBinarySnapshot(path.join(MEM, "knowledge.db"), snapKnowDB)
         restoreBinarySnapshot(path.join(MEM, "knowledge.db-wal"), snapKnowDBWal)
         restoreBinarySnapshot(path.join(MEM, "knowledge.db-shm"), snapKnowDBShm)
-        for (const f of fs.readdirSync(BAK).filter(f => f.startsWith("knowledge_prestart_"))) fs.removeSync(path.join(BAK, f))
+        check("pre-existing knowledge backups restored byte-for-byte", restorePrestartBackups(snapBackups))
         for (const f of fs.readdirSync(MEM).filter(f => f.includes("knowledge.json.corrupt_"))) fs.removeSync(path.join(MEM, f))
     }
 

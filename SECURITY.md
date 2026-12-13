@@ -1,6 +1,6 @@
 # Security Policy
 
-Brainige WhatsApp Bot answers real customer questions and stores private messages, files, and photos on one machine, so security reports need careful handling. Please report problems privately to protect users before a fix is available.
+Brainige WhatsApp Bot answers real customer questions and stores private customer content on one machine, so security reports need careful handling. Please report problems privately to protect users before a fix is available.
 
 ## Supported versions
 
@@ -49,7 +49,7 @@ We keep report details private until a fix is available, and then you may publis
 
 - Code in `bot.js`, `src/`, and the test suites
 - The local dashboard server, its token check, and exposed data
-- Local storage of customer messages, files, links, media, and logs
+- Local storage of customer messages and files, plus links, media, or logs
 - Flaws that let someone read, change, or send messages without permission
 
 ## What is out of scope
@@ -70,7 +70,10 @@ We don't offer a bug bounty or payment because one maintainer runs this small bu
 
 ## How the bot handles data
 
-- The bot runs on one machine, and the dashboard binds only to `127.0.0.1` while refusing requests without a valid token.
-- Customer messages, saved media, logs, and the knowledge base stay local in `memory/`, `logs/`, and `media/`, and the bot doesn't upload these files.
+- The bot and dashboard run on one machine. The dashboard binds only to `127.0.0.1`. It checks loopback Host headers and requires a valid Bearer token for health and data routes. Mutations and SSE-ticket creation need the same token. Only the built login shell and its assets are public.
+- The dashboard token stays in the browser tab's `sessionStorage` and out of URLs. SSE uses single-use, 15-second tickets instead of the main token. Logout clears the token or warns you to close the tab if the browser cannot clear it.
+- Dashboard reads use read-only database connections. Mutations use the existing admin functions and leave a `[DASHBOARD]` audit entry.
+- Customer messages, saved media, logs, and the knowledge base stay local in `memory/`, `logs/`, and `media/`, and the bot doesn't upload these files. The dashboard makes no external runtime requests.
 - The optional VirusTotal check is the only external call. VirusTotal receives submitted URLs only when `VT_API_KEY` is set, and the bot never prints your API key.
+- Handled write failures are logged and rolled back where possible. Crash/power-loss atomicity across a database and JSON file is not guaranteed. Conversation backups use SQLite's online backup API and are published only after all three files are complete.
 - The bot has no analytics, telemetry, or cloud account.

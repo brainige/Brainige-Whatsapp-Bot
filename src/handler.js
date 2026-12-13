@@ -10,7 +10,7 @@
 const fs = require("fs-extra")
 const path = require("path")
 
-const { PATHS, MEDIA_MAX_BYTES, LLM_DONT_KNOW, LLM_DONT_KNOW_BN, LLM_DONT_KNOW_HI,
+const { PATHS, MEDIA_MAX_BYTES, MEDIA_FILES_PER_CHAT_MAX, LLM_DONT_KNOW, LLM_DONT_KNOW_BN, LLM_DONT_KNOW_HI,
     OWNER_DISPLAY, OWNER_DISPLAY_BN, OWNER_DISPLAY_HI, HANDOFF_WINDOW_MS,
     GROUP_CONFIDENCE_THRESHOLD, THRESHOLD_HIGH, THRESHOLD_MEDIUM } = require("./config")   // the decision thresholds now come from config (they existed there but were never used before)
 const state = require("./state")
@@ -25,10 +25,10 @@ const {
 } = require("./memory")
 const { saveConversation } = require("./db")
 const { logIncoming, logBotReply, logOutgoing, logHumanNeeded, logAdminActivity, logError, logMiss } = require("./logging")
-const { markProcessed, preRegisterBotText, trackBotReply, isBotSentText, getLastMessage, setLastMessage } = require("./tracking")
+const { markProcessed, unmarkProcessed, preRegisterBotText, trackBotReply, isBotSentText, getLastMessage, setLastMessage } = require("./tracking")
 const { notifyAdmin, notifyAdminBatched } = require("./notify")
 const sendGuard = require("./sendGuard")
-const { extractURLs, stripURLs, checkURL, getContactName, appendLinkLedger, buildLinkEntry, URL_SCAN_MAX_CHARS } = require("./security")
+const { extractURLs, stripURLs, checkURLDetailed, getContactName, appendLinkLedger, buildLinkEntry, URL_SCAN_MAX_CHARS } = require("./security")
 const { callLLM } = require("./llm")
 const { checkAndTriggerPause, isUserPaused, isGloballyPaused, isInDND, getPauseDuration } = require("./pause")
 const { activateHandoff, isHandoffActive } = require("./handoff")
@@ -38,7 +38,21 @@ const { handleCommand } = require("./admin")
 /* Wire the send guard's drop events → digest counters + a batched admin
    notice. A suppressed/dropped reply means that customer got silence — it is
    always visible to the owner, never silent. */
-sendGuard.initDropLogger(({ chatId, reason }) => {
+sendGuard.initDropLogger(({ chatId, reason, error }) => {
+    if (reason === "send_retry") {
+        notifyAdminBatched("Reply guard", `⚠️ reply to ${getNumber(chatId)} failed; retrying once. ${String(error || "").substring(0, 160)}`)
+        return
+    }
+    if (reason === "send_failed") {
+        bumpDigestSendGuard("sendFailed")
+        notifyAdminBatched("Reply guard", `❌ reply to ${getNumber(chatId)} failed again and was dropped after one retry. ${String(error || "").substring(0, 160)}`)
+        return
+    }
+    if (reason === "queue_full") {
+        bumpDigestSendGuard("rateDropped")
+        notifyAdminBatched("Reply guard", `🧺 reply queue full for ${getNumber(chatId)}; the new reply was rejected before queueing`)
+        return
+    }
     if (reason === "authorization_revoked") {
         logAdminActivity(`[REPLY CANCELLED] ${getNumber(chatId)} — pause/handoff/block/DND changed before send`)
         notifyAdminBatched("Reply guard", `🛑 reply cancelled for ${getNumber(chatId)} — pause/handoff/block/DND changed before send`)
@@ -218,12 +232,10 @@ function decide(rawMsg, user, intentResult, matchResult, isGroup, hnCheck, group
         if (confidence !== "high" || !hasQuickPool) return { action: DECISION.SILENT, reason: "too short + no match" }
     }
 
-    if (confidence === "high" && QUICK_REPLY_POOL[intent]) {
-        if (intent === "greeting" && ctx) {
-        } else if ((intent === "chat" || intent === "help") && profile && (profile.isAngry || profile.isSad)) {
-        } else {
-            return { action: DECISION.REPLY_QUICK, reason: `intent=${intent}` }
-        }
+    if (confidence === "high" && QUICK_REPLY_POOL[intent] &&
+        !(intent === "greeting" && ctx) &&
+        !((intent === "chat" || intent === "help") && profile && (profile.isAngry || profile.isSad))) {
+        return { action: DECISION.REPLY_QUICK, reason: `intent=${intent}` }
     }
 
     const finalScore = fuseConfidence(hybridScore, intentWeight)
@@ -259,12 +271,53 @@ function isGroupLearnEnabled(groupId) {
         !state.settings.groupBlacklist.includes(groupId)
 }
 
+// A reservation is synchronous, so two incoming messages cannot both pass a
+// 399-file check before either download starts. It covers this process only;
+// the pre-save recheck also accounts for files added by another writer.
+const mediaSlotReservations = new Map()
+function mediaFileCount(mediaDir) {
+    try { return fs.readdirSync(mediaDir).length } catch { return 0 }
+}
+function reserveMediaSlot(mediaDir) {
+    fs.ensureDirSync(mediaDir)
+    const key = path.resolve(mediaDir)
+    const count = mediaFileCount(mediaDir) + (mediaSlotReservations.get(key) || 0)
+    if (count >= MEDIA_FILES_PER_CHAT_MAX) return { key, allowed: false, count }
+    mediaSlotReservations.set(key, (mediaSlotReservations.get(key) || 0) + 1)
+    return { key, allowed: true, count: count + 1 }
+}
+function recheckReservedMediaSlot(admission) {
+    const otherReservations = Math.max(0, (mediaSlotReservations.get(admission.key) || 0) - 1)
+    const count = mediaFileCount(admission.key) + otherReservations
+    return { allowed: count < MEDIA_FILES_PER_CHAT_MAX, count }
+}
+function releaseMediaSlot(admission) {
+    const remaining = (mediaSlotReservations.get(admission.key) || 0) - 1
+    if (remaining > 0) mediaSlotReservations.set(admission.key, remaining)
+    else mediaSlotReservations.delete(admission.key)
+}
+
+/* EventEmitter callbacks do not await promises. Keep both sync throws and
+   rejected handlers out of the process-level crash path, with a durable log. */
+function dispatchMessage(message, handler = onMessage) {
+    return Promise.resolve()
+        .then(() => handler(message))
+        .catch(err => {
+            logError("handler.dispatchMessage", "message event failed outside the normal handler guard", err)
+            return false
+        })
+}
+
 /* ── main handler ── */
 async function onMessage(message) {
+    let id = null
+    // Conservative F-14 rule: owner/admin activity is never auto-retried.
+    // Customer IDs are released only before learning or a reply is attempted.
+    let preserveProcessed = !!message.fromMe
     try {
         if (!message.body && !message.hasMedia) return
 
-        const id = message.id?._serialized
+        id = message.id?._serialized
         if (!id || state.processed.has(id)) return
         markProcessed(id)
 
@@ -376,37 +429,42 @@ async function onMessage(message) {
                     logIncoming(user, rawBody || "[no caption]", `too_large_${fmtMB(sizeHint)}_skipped`, isGroup ? groupName : undefined, replyToLabel)
                     console.log(`⚠️  Media from ${getNumber(user)} skipped — ${fmtMB(sizeHint)} is over the ${fmtMB(MEDIA_MAX_BYTES)} cap (not downloaded).`)
                 } else {
-                    const media = await message.downloadMedia()
-                    if (media && media.data) {
-                        const bytes = downloadedMediaBytes(media)   // exact library-reported size when available, else base64 estimate
-                        if (bytes > MEDIA_MAX_BYTES) {
-                            logIncoming(user, rawBody || "[no caption]", `too_large_${fmtMB(bytes)}_not_saved`, isGroup ? groupName : undefined, replyToLabel)
-                            console.log(`⚠️  Media from ${getNumber(user)} downloaded but NOT saved — ${fmtMB(bytes)} is over the ${fmtMB(MEDIA_MAX_BYTES)} cap.`)
-                        } else {
-                            /* S1 fix: the extension comes from the SENDER-declared
-                               mimetype. Keep letters/digits ONLY — every separator
-                               (/, \, ..) is stripped, so the file name can never
-                               steer the write outside this chat's folder. */
-                            const rawExt = (media.mimetype || "").split("/")[1]?.split(";")[0] || "bin"
-                            const ext = rawExt.toLowerCase().replace(/[^a-z0-9]/g, "").substring(0, 12) || "bin"
-                            const mediaDir = isGroup ? path.join(PATHS.MEDIA_GROUPS, groupName || getNumber(user)) : path.join(PATHS.MEDIA_CHATS, getNumber(user))
-                            fs.ensureDirSync(mediaDir)
-                            /* S2 fix: per-chat file budget — one sender must not be
-                               able to fill the disk with files. */
-                            const MEDIA_FILES_PER_CHAT_MAX = 400
-                            let filesHere = 0
-                            try { filesHere = fs.readdirSync(mediaDir).length } catch { }
-                            if (filesHere >= MEDIA_FILES_PER_CHAT_MAX) {
-                                logIncoming(user, rawBody || "[no caption]", `media_quota_${filesHere}_skipped`, isGroup ? groupName : undefined, replyToLabel)
-                                console.log(`⚠️  Media from ${getNumber(user)} skipped — this chat already holds ${filesHere} files (cap ${MEDIA_FILES_PER_CHAT_MAX}); nothing downloaded.`)
-                            } else {
-                                const fname = `${getNumber(user)}_${Date.now()}.${ext}`
-                                fs.writeFileSync(path.join(mediaDir, fname), Buffer.from(media.data, "base64"))
-                                logIncoming(user, rawBody || "[no caption]", `${fname}`, isGroup ? groupName : undefined, replyToLabel)
-                            }
-                        }
+                    const mediaDir = isGroup ? path.join(PATHS.MEDIA_GROUPS, groupName || getNumber(user)) : path.join(PATHS.MEDIA_CHATS, getNumber(user))
+                    const admission = reserveMediaSlot(mediaDir)
+                    if (!admission.allowed) {
+                        logIncoming(user, rawBody || "[no caption]", `media_quota_${admission.count}_skipped`, isGroup ? groupName : undefined, replyToLabel)
+                        console.log(`⚠️  Media from ${getNumber(user)} skipped — this chat already holds ${admission.count} file slot(s) (cap ${MEDIA_FILES_PER_CHAT_MAX}); not downloaded.`)
                     } else {
-                        logIncoming(user, rawBody || "[media received]", "download_failed", isGroup ? groupName : undefined, replyToLabel)
+                        try {
+                            const media = await message.downloadMedia()
+                            if (media && media.data) {
+                                const bytes = downloadedMediaBytes(media)   // exact library-reported size when available, else base64 estimate
+                                if (bytes > MEDIA_MAX_BYTES) {
+                                    logIncoming(user, rawBody || "[no caption]", `too_large_${fmtMB(bytes)}_not_saved`, isGroup ? groupName : undefined, replyToLabel)
+                                    console.log(`⚠️  Media from ${getNumber(user)} downloaded but NOT saved — ${fmtMB(bytes)} is over the ${fmtMB(MEDIA_MAX_BYTES)} cap.`)
+                                } else {
+                                    /* S1 fix: the extension comes from the SENDER-declared
+                                       mimetype. Keep letters/digits ONLY — every separator
+                                       (/, \, ..) is stripped, so the file name can never
+                                       steer the write outside this chat's folder. */
+                                    const rawExt = (media.mimetype || "").split("/")[1]?.split(";")[0] || "bin"
+                                    const ext = rawExt.toLowerCase().replace(/[^a-z0-9]/g, "").substring(0, 12) || "bin"
+                                    const saveCheck = recheckReservedMediaSlot(admission)
+                                    if (!saveCheck.allowed) {
+                                        logIncoming(user, rawBody || "[no caption]", `media_quota_${saveCheck.count}_not_saved`, isGroup ? groupName : undefined, replyToLabel)
+                                        console.log(`⚠️  Media from ${getNumber(user)} downloaded but NOT saved — the chat reached its ${MEDIA_FILES_PER_CHAT_MAX}-file slot cap.`)
+                                    } else {
+                                        const fname = `${getNumber(user)}_${Date.now()}.${ext}`
+                                        fs.writeFileSync(path.join(mediaDir, fname), Buffer.from(media.data, "base64"))
+                                        logIncoming(user, rawBody || "[no caption]", `${fname}`, isGroup ? groupName : undefined, replyToLabel)
+                                    }
+                                }
+                            } else {
+                                logIncoming(user, rawBody || "[media received]", "download_failed", isGroup ? groupName : undefined, replyToLabel)
+                            }
+                        } finally {
+                            releaseMediaSlot(admission)
+                        }
                     }
                 }
             } catch {
@@ -449,7 +507,7 @@ async function onMessage(message) {
         bumpDigestMessage()
         trackNewContact(user)
 
-        const groupEngaged = isGroup ? await shouldProcessGroupMessage(message, rawBody) : true
+        const groupEngaged = !isGroup || await shouldProcessGroupMessage(message, rawBody)
         /* S2 fix (ReDoS): only the first URL_SCAN_MAX_CHARS characters of a
            message are scanned for links. A message longer than that gets its
            head scanned and the owner is told — the tail is never silently
@@ -484,11 +542,22 @@ async function onMessage(message) {
             const name = await getContactName(senderJid)
             const sourceLabel = `${getNumber(senderJid)}${isGroup ? ` in ${groupName || "group"}` : ""}`
             const verdicts = await Promise.all(urls.map(url =>
-                checkURL(url, sourceLabel, senderJid, name, isGroup ? "group" : "dm", groupName)))
-            if (verdicts.some(v => !v)) {
+                checkURLDetailed(url, sourceLabel, senderJid, name, isGroup ? "group" : "dm", groupName)))
+            if (verdicts.some(v => v && v.verdict === "malicious")) {
                 logHumanNeeded(user, rawBody, "unsafe_link")
                 bumpDigest(null, "unsafe_link")
                 return   // stop processing this message (no contact reply)
+            }
+            const unchecked = verdicts.find(v => !v || v.allow !== true)
+            if (unchecked !== undefined) {
+                // Queue saturation is NOT a safe VT verdict and is NOT the
+                // owner's documented VT-outage fail-open path. Stop for human
+                // review with an honest category; no-key/outage results still
+                // carry allow:true and continue as before.
+                const reason = unchecked && unchecked.reason === "vt_queue_full" ? "vt_queue_full" : "link_not_checked"
+                logHumanNeeded(user, rawBody, reason)
+                bumpDigest(null, reason)
+                return
             }
         }
 
@@ -498,10 +567,11 @@ async function onMessage(message) {
         const msg = normalize(rawBody)
         if (!msg || msg.length < 2) return
 
-        // Admin commands (admin JID or self-chat, incoming side)
+        // Admin commands may mutate state, so a failure is never auto-retried.
+        if (rawBody.trim().startsWith("!")) preserveProcessed = true
         if (await handleCommand(message, user, rawBody)) return
 
-        const pauseTriggered = isGroup ? false : checkAndTriggerPause(user, rawBody)   // DM-only
+        const pauseTriggered = !isGroup && checkAndTriggerPause(user, rawBody)   // DM-only
 
         const intentResult = detectIntent(msg)
         const { intent } = intentResult
@@ -515,7 +585,7 @@ async function onMessage(message) {
         // DM sequential learning is REMOVED: a customer's messages never pair with
         // each other. In DMs the incoming message only HOLDS the pending-question
         // slot; learning happens when the OWNER replies from the phone (fromMe branch).
-        const groupLearnOK = isGroup ? isGroupLearnEnabled(user) : true
+        const groupLearnOK = !isGroup || isGroupLearnEnabled(user)
         if (isGroup && state.settings.learning && !isLearnBlocked && groupLearnOK &&
             urls.length === 0 && msgStripped.length > 4 &&
             intent !== "greeting" && intent !== "short" && intent !== "bye" && message.hasQuotedMsg) {
@@ -524,6 +594,7 @@ async function onMessage(message) {
                 if (quotedMsg && quotedMsg.fromMe && quotedMsg.body && quotedMsg.body.trim().length > 2) {
                     // Group members are not trusted teachers — the pair goes to
                     // the review queue, never a direct commit.
+                    preserveProcessed = true
                     const ok = await learn(quotedMsg.body.trim(), rawBody.trim(), false, 1.0, `group reply in ${groupName || user}`, "group_quoted")
                     if (ok) console.log(`👥 GROUP REPLY QUEUED FOR REVIEW in ${groupName || user}: "${quotedMsg.body.substring(0, 30)}" → "${rawBody.substring(0, 30)}"`)
                 }
@@ -594,11 +665,13 @@ async function onMessage(message) {
             if (dryRunMode()) {
                 console.log(`🧪 DRY-RUN — would send to ${getNumber(user)}:\n${fullReply}`)
                 logAdminActivity(`[DRY-RUN] to ${getNumber(user)}: ${fullReply}`)
-                if (opts && opts.onSent) opts.onSent()
+                // Preview only: no real reply happened, so no success counter,
+                // knowledge-use increment, or LLM learning callback may run.
                 return null
             }
             preRegisterBotText(fullReply)
             sendGuard.guardCustomerReply(user, fullReply, async () => {
+                preserveProcessed = true
                 const sent = await message.reply(fullReply)
                 trackBotReply(sent, fullReply)
                 logBotReply(user, fullReply, isGroup ? groupName : undefined)
@@ -683,9 +756,9 @@ async function onMessage(message) {
                     const finalScore = fuseConfidence(matchResult.hybridScore, intentResult.intentWeight)
                     if (finalScore >= THRESHOLD_MEDIUM && (activeCtx || intent === "help" || intent === "question") && matchResult.reply) {   // F2
                         const personalized = composePersonalizedReply(matchResult.reply, profile, matchResult.uses, lang)
-                        await sendOrDryRun(`QUICK REPLY : ${personalized}`)
-                        bumpDigest("kbReplies")
-                        bumpKnowledgeHit(matchResult.id)
+                        await sendOrDryRun(`QUICK REPLY : ${personalized}`, {
+                            onSent: () => { bumpDigest("kbReplies"); bumpKnowledgeHit(matchResult.id) }
+                        })
                     }
                 }
                 break
@@ -700,9 +773,11 @@ async function onMessage(message) {
         }
 
     } catch (err) {
+        logError("handler.onMessage", id ? `message handling failed (${id})` : "message handling failed", err)
         console.error("❌ HANDLER ERROR:", err.message)
         console.error(err.stack)
+        if (id && !preserveProcessed) await unmarkProcessed(id)
     }
 }
 
-module.exports = { onMessage, decide, DECISION, getQuickReply, composePersonalizedReply, shouldProcessGroupMessage, isGroupLearnEnabled, QUICK_REPLY_POOL, QUICK_REPLY_POOL_BN, QUICK_REPLY_POOL_HI, isDontKnowReply }
+module.exports = { onMessage, dispatchMessage, decide, DECISION, getQuickReply, composePersonalizedReply, shouldProcessGroupMessage, isGroupLearnEnabled, QUICK_REPLY_POOL, QUICK_REPLY_POOL_BN, QUICK_REPLY_POOL_HI, isDontKnowReply }

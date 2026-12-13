@@ -62,9 +62,7 @@ function extractEmojis(text) {
         const code = char.codePointAt(0)
         if (!code) return false
         return (code >= 0x1F300 && code <= 0x1F9FF) ||
-            (code >= 0x1F600 && code <= 0x1F64F) ||
             (code >= 0x2600 && code <= 0x27BF) ||
-            (code >= 0x1F680 && code <= 0x1F6FF) ||
             (code >= 0x2300 && code <= 0x23FF) ||
             (code >= 0x2100 && code <= 0x2B55)
     })
@@ -185,10 +183,8 @@ function isNearDuplicate(text1, text2, threshold = 0.90) {
     if (!clean1.length || !clean2.length) return false
     const words1 = new Set(clean1.split(/\s+/).filter(w => w.length > 1))
     const words2 = new Set(clean2.split(/\s+/).filter(w => w.length > 1))
-    let intersection = 0
-    for (const w of words1) if (words2.has(w)) intersection++
-    const union = words1.size + words2.size - intersection
-    return union === 0 ? false : intersection / union >= threshold
+    if (words1.size === 0 && words2.size === 0) return false
+    return jaccardSimFromSets(words1, words2) >= threshold
 }
 
 /* ── intent detection (English-only regex) ── */
@@ -276,14 +272,16 @@ function isQuestionLike(text) {
    a translated line by mistake. */
 const BENGALI_SCRIPT = /[\u0980-\u09FF]/
 const DEVANAGARI_SCRIPT = /[\u0900-\u097F]/
+const BENGALI_SCRIPT_GLOBAL = new RegExp(BENGALI_SCRIPT.source, "g")
+const DEVANAGARI_SCRIPT_GLOBAL = new RegExp(DEVANAGARI_SCRIPT.source, "g")
 const ROMANIZED_BN = /\b(kemon|kivabe|kibhabe|kothay|kothai|kobe|kokhon|keno|naki|koto|valo|achi|jonno|ektu|onek|tahole|othoba|jodi|tumi|apni|bhalo|kharap|korbo|dhonnobad|maaf)\b/gi
 const ROMANIZED_HI = /\b(kya|kab|kaise|kahan|kyun|kaun|nahi|haan|bahut|bohot|zyada|matlab|lekin|agar|phir|kuch|isliye|kyunki|aap|hoga|mujhe|mera|dhanyawad|shukriya|hai|hain|chahiye|aapka|bhai|yaar)\b/gi
 
 function detectLanguage(msg) {
     const text = String(msg || "")
     if (BENGALI_SCRIPT.test(text) || DEVANAGARI_SCRIPT.test(text)) {
-        const bn = (text.match(/[\u0980-\u09FF]/g) || []).length
-        const hi = (text.match(/[\u0900-\u097F]/g) || []).length
+        const bn = (text.match(BENGALI_SCRIPT_GLOBAL) || []).length
+        const hi = (text.match(DEVANAGARI_SCRIPT_GLOBAL) || []).length
         return hi > bn ? "hi" : "bn"
     }
     const bnHits = (text.match(ROMANIZED_BN) || []).length

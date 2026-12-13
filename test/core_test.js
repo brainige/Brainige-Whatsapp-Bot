@@ -53,6 +53,7 @@ function restoreFile(p, content) {
 async function main() {
     /* ── snapshots: the real project files must survive this test ── */
     const { PATHS, KB_FULL_SCAN_MAX, KB_CANDIDATE_POOL, MEDIA_MAX_BYTES, EMBED_CACHE_MAX, LLM_DONT_KNOW } = require("../src/config")
+    const { MISSES_LOG } = require("../src/misses")
     const snapKnowledge = snapshotFile(PATHS.KNOWLEDGE)
     const snapKnowledgeBak = snapshotFile(PATHS.KNOWLEDGE + ".bak")
     const snapCache = snapshotFile(PATHS.EMBED_CACHE)
@@ -61,6 +62,7 @@ async function main() {
     const snapSettingsBak = snapshotFile(PATHS.SETTINGS + ".bak")   // saveJSON keeps .bak for settings/memory now
     const snapMemoryBak = snapshotFile(PATHS.MEMORY + ".bak")
     const snapProcessedIds = snapshotFile(PATHS.PROCESSED_IDS)
+    const snapMisses = snapshotFile(MISSES_LOG)
 
     const state = require("../src/state")
     const text = require("../src/text")
@@ -251,6 +253,38 @@ async function main() {
     check("oversized-but-unknown-size media downloaded but NOT saved", filesInMediaDir() === 1)
     check("log records the post-download skip", chatLog().includes("too_large_") && chatLog().includes("_not_saved"))
 
+    /* ═══════════ P1 F-03: folder admission happens BEFORE download ═══════════ */
+    console.log("\n── media folder quota admission before download ──")
+    for (let i = filesInMediaDir(); i < 400; i++) fs.writeFileSync(path.join(mediaDir, `quota_${i}.txt`), "x")
+    let quotaDownloads = 0
+    const fullQuotaMessage = {
+        id: { _serialized: "TESTDE_MEDIA_FULL_QUOTA" }, body: "pic", fromMe: false, from: TEST_USER,
+        hasMedia: true, type: "image", hasQuotedMsg: false, _data: {},
+        downloadMedia: async () => { quotaDownloads++; return { mimetype: "image/jpeg", data: Buffer.from("full").toString("base64") } },
+        reply: async () => ({ id: { _serialized: "X" } }), getChat: async () => ({ name: null }), getQuotedMessage: async () => null
+    }
+    await handler.onMessage(fullQuotaMessage)
+    check("a full 400-file folder is rejected BEFORE download", quotaDownloads === 0 && filesInMediaDir() === 400)
+
+    fs.removeSync(path.join(mediaDir, "quota_1.txt"))   // 399 files remain
+    let concurrentDownloads = 0
+    const makeConcurrentMedia = id => ({
+        id: { _serialized: id }, body: "pic", fromMe: false, from: TEST_USER,
+        hasMedia: true, type: "image", hasQuotedMsg: false, _data: {},
+        downloadMedia: async () => {
+            concurrentDownloads++
+            await sleep(40)
+            return { mimetype: "image/jpeg", data: Buffer.from(id).toString("base64") }
+        },
+        reply: async () => ({ id: { _serialized: "X" } }), getChat: async () => ({ name: null }), getQuotedMessage: async () => null
+    })
+    await Promise.all([
+        handler.onMessage(makeConcurrentMedia("TESTDE_MEDIA_CONCURRENT_A")),
+        handler.onMessage(makeConcurrentMedia("TESTDE_MEDIA_CONCURRENT_B"))
+    ])
+    check("at 399 files only one concurrent arrival downloads and saves", concurrentDownloads === 1 && filesInMediaDir() === 400)
+    check("the quota log records the pre-download rejection", chatLog().includes("media_quota_400_skipped"))
+
     /* ═══════════ embedding cache cap ═══════════ */
     console.log("\n── embedding cache cap ──")
     check("EMBED_CACHE_MAX is 25,000 (4x smaller worst case)", EMBED_CACHE_MAX === 25000)
@@ -309,6 +343,96 @@ async function main() {
     check("normal LLM reply reaches the contact", replies.some(t => t.includes("wug ecosystem thrives")))
     check("normal LLM reply IS queued for review (+1)", reviewCount() === reviewBefore + 1)
 
+    /* ═══════════ P2 backend reporting + dashboard configuration ═══════════ */
+    console.log("")
+    console.log("── P2 backend reporting + dashboard configuration ──")
+    const { execFileSync } = require("child_process")
+    const portGuard = path.join(__dirname, "env_guard.cjs")
+    const configPath = path.join(__dirname, "..", "src", "config.js")
+    function readDashboardPort(rawValue) {
+        const env = { ...process.env, NODE_OPTIONS: "" }
+        if (rawValue === undefined) delete env.DASHBOARD_PORT
+        else env.DASHBOARD_PORT = rawValue
+        const script = `const cfg = require(${JSON.stringify(configPath)}); console.log("P2_PORT_RESULT=" + JSON.stringify({ raw: String(cfg.DASHBOARD_PORT), valid: Number.isInteger(cfg.DASHBOARD_PORT) && cfg.DASHBOARD_PORT >= 1 && cfg.DASHBOARD_PORT <= 65535 }))`
+        const output = execFileSync(process.execPath, ["--require", portGuard, "-e", script], { env, encoding: "utf8" })
+        const line = output.split(String.fromCharCode(10)).find(row => row.startsWith("P2_PORT_RESULT="))
+        return JSON.parse(line.slice("P2_PORT_RESULT=".length))
+    }
+    const portCases = [
+        [undefined, "7800", true, "unset port uses the 7800 default"],
+        ["", "7800", true, "empty port uses the 7800 default"],
+        ["7901", "7901", true, "a numeric port remains intact"],
+        ["not-a-number", null, false, "non-numeric port is invalid, not the default"],
+        ["0", null, false, "zero is invalid, not the default"],
+        ["-1", "-1", false, "negative port remains invalid"],
+        ["1.5", "1.5", false, "fractional port remains invalid"],
+    ]
+    for (const [input, expectedRaw, expectedValid, label] of portCases) {
+        const result = readDashboardPort(input)
+        check(`F-11 ${label}`, result.valid === expectedValid && (expectedRaw === null ? result.raw !== "7800" : result.raw === expectedRaw))
+    }
+    const zeroPortDashboard = require("../src/dashboard").init({
+        getToken: () => "P2_SYNTHETIC_DASHBOARD_TOKEN_NOT_A_SECRET",
+        getPort: () => 0,
+        logError: () => { },
+        distDir: path.join(__dirname, "missing-dashboard-dist"),
+        graceMs: 1,
+    })
+    const zeroPortStart = await zeroPortDashboard.start()
+    check("F-11 the real dashboard rejects port zero without opening a listener",
+        zeroPortStart.started === false && zeroPortStart.reason === "bad_port" && zeroPortDashboard.isRunning() === false)
+    await zeroPortDashboard.stop()
+
+    const snapP2AdminLog = snapshotFile(PATHS.LOG_ADMIN)
+    const previousConvoMemory = state.convoMemory
+    const previousDigestState = state.settings.digestState
+    try {
+        const now = Date.now()
+        const { CONVO_TTL } = require("../src/config")
+        state.convoMemory = new Map([
+            ["p2-active@c.us", { messages: ["first", "second"], lastActivity: now - 1000, profile: { tone: "calm" } }],
+            ["p2-expired@c.us", { messages: ["first", "second"], lastActivity: now - CONVO_TTL - 1000, profile: { tone: "old" } }],
+            ["p2-restored@c.us", { messages: ["restored one", "restored two"], lastActivity: 0, profile: null }],
+            ["p2-single@c.us", { messages: ["only one"], lastActivity: now, profile: null }],
+        ])
+        const activeRows = admin.collectContexts()
+        check("F-25 context list excludes expired and decision-inactive rows", activeRows.length === 1 && activeRows[0].id === "p2-active")
+        check("F-25 stats use the same active-context predicate", admin.collectStats().active_contexts === 1)
+
+        const populatedContext = await admin.executeDashboardCommand("!context")
+        check("F-26 non-empty !context retains its heading and active row",
+            populatedContext.reply.includes("Active conversational contexts:") && populatedContext.reply.includes("p2-active"))
+
+        state.convoMemory = new Map([
+            ["p2-expired@c.us", { messages: ["first", "second"], lastActivity: 0, profile: null }],
+        ])
+        const expiredOnlyContext = await admin.executeDashboardCommand("!context")
+        check("F-26 expired-only !context also returns the fallback", expiredOnlyContext.reply === "No active contexts.")
+
+        state.convoMemory = new Map()
+        const emptyContext = await admin.executeDashboardCommand("!context")
+        check("F-26 empty !context returns its intended fallback", emptyContext.handled === true && emptyContext.reply === "No active contexts.")
+
+        function digestLine(totals) {
+            state.settings.digestState = { totals, hnCategories: {}, newContacts: [] }
+            return digest.buildDigestText().split(String.fromCharCode(10)).find(row => row.startsWith("Replies sent"))
+        }
+        check("F-27 KB-only digest percentage", digestLine({ kbReplies: 4, llmReplies: 0, quickReplies: 0 }).includes("KB 100% / LLM 0% / Quick 0%"))
+        check("F-27 LLM-only digest percentage", digestLine({ kbReplies: 0, llmReplies: 4, quickReplies: 0 }).includes("KB 0% / LLM 100% / Quick 0%"))
+        check("F-27 quick-only activity is not counted as LLM", digestLine({ kbReplies: 0, llmReplies: 0, quickReplies: 4 }).includes("KB 0% / LLM 0% / Quick 100%"))
+        check("F-27 mixed digest percentages use their own numerators", digestLine({ kbReplies: 1, llmReplies: 2, quickReplies: 1 }).includes("KB 25% / LLM 50% / Quick 25%"))
+        check("F-27 zero replies keep every ratio at zero", digestLine({ kbReplies: 0, llmReplies: 0, quickReplies: 0 }).includes("KB 0% / LLM 0% / Quick 0%"))
+    } finally {
+        state.convoMemory = previousConvoMemory
+        state.settings.digestState = previousDigestState
+        restoreFile(PATHS.LOG_ADMIN, snapP2AdminLog)
+    }
+
+    const exampleLines = fs.readFileSync(path.join(__dirname, "..", ".env.example"), "utf8")
+        .split(String.fromCharCode(10)).map(line => line.trim())
+    check("F-30 example documents placeholder-only dashboard token and port",
+        exampleLines.includes("DASHBOARD_TOKEN=") && exampleLines.includes("DASHBOARD_PORT=7800"))
+
     /* ═══════════ cleanup: leave the project pristine ═══════════ */
     console.log("\n── cleanup ──")
     state.llmAvailable = false
@@ -342,6 +466,8 @@ async function main() {
         path.join(PATHS.MEDIA_CHATS, "0000000000"),
     ]) { try { fs.removeSync(f) } catch { } }
 
+    restoreFile(MISSES_LOG, snapMisses)
+    check("misses.txt restored to its pre-run state", snapshotFile(MISSES_LOG) === snapMisses)
     check("cleanup done (files restored, test rows removed)", true)
 
     console.log("\n═══════════════════════════════")

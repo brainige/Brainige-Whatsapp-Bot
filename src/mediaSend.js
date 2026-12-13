@@ -7,7 +7,7 @@
    as sendGuard.init. Whatever fails goes through logError first: nothing
    about a send is ever silent. */
 
-const fs = require("fs-extra")
+const fs = require("fs")
 const { MEDIA_MAX_BYTES } = require("./config")
 const { logError } = require("./logging")
 

@@ -1,10 +1,9 @@
 "use strict"
 /* src/digest.js — daily 9 PM IST digest, counters in settings.digestState. */
 
-const { DIGEST_HOUR, PATHS, VERSION, BRAND_NAME, saveSettings } = require("./config")
+const { DIGEST_HOUR, VERSION, BRAND_NAME, saveSettings } = require("./config")
 const state = require("./state")
-const { istNow } = require("./util")
-const { getNumber } = require("./util")
+const { istNow, getNumber } = require("./util")
 const { logError } = require("./logging")
 
 function bumpDigest(counter, label) {
@@ -40,9 +39,9 @@ function bumpDigestHandoff() {
     } catch (e) { logError("digest.bumpDigestHandoff", "handoff counter failed", e) }
 }
 
-/* Counts bot replies the send guard suppressed (identical-text) or
-   dropped (over the hourly cap + too old in the queue) — the daily digest shows
-   the owner exactly which customers got silence. */
+/* Counts bot replies the send guard suppressed (identical-text), dropped
+   (over the hourly cap + too old in the queue), or lost after one real-send
+   retry — the daily digest shows exactly which customers got silence. */
 function bumpDigestSendGuard(kind) {
     try {
         const ds = state.settings.digestState
@@ -65,7 +64,8 @@ function buildDigestText() {
     const t = ds.totals || {}
     const total = (t.kbReplies || 0) + (t.llmReplies || 0) + (t.quickReplies || 0)
     const kbRatio = total > 0 ? Math.round(((t.kbReplies || 0) / total) * 100) : 0
-    const llmRatio = total > 0 ? 100 - kbRatio : 0
+    const llmRatio = total > 0 ? Math.round(((t.llmReplies || 0) / total) * 100) : 0
+    const quickRatio = total > 0 ? Math.round(((t.quickReplies || 0) / total) * 100) : 0
     const topHN = Object.entries(ds.hnCategories || {})
         .sort((a, b) => b[1] - a[1]).slice(0, 3)
         .map(([label, n]) => `${label} (${n})`).join(", ") || "none"
@@ -73,14 +73,14 @@ function buildDigestText() {
         `📈 Daily digest — ${BRAND_NAME} v${VERSION}\n` +
         `${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}\n\n` +
         `Messages handled : ${t.messages || 0}\n` +
-        `Replies sent    : ${total} (KB ${kbRatio}% / LLM ${llmRatio}%)\n` +
+        `Replies sent    : ${total} (KB ${kbRatio}% / LLM ${llmRatio}% / Quick ${quickRatio}%)\n` +
         `  • KB hits     : ${t.kbReplies || 0}\n` +
         `  • LLM         : ${t.llmReplies || 0}\n` +
         `  • Quick       : ${t.quickReplies || 0}\n` +
         `Human-needed    : ${Object.values(ds.hnCategories || {}).reduce((s, n) => s + n, 0)}\n` +
         `Paused/DND skips: ${t.pausedSkips || 0}\n` +
         `Owner handoffs  : ${t.handoffs || 0}\n` +
-        `Guarded (H)     : ${t.identicalSuppressed || 0} identical-suppressed / ${t.rateDropped || 0} rate-capped drops\n` +
+        `Guarded (H)     : ${t.identicalSuppressed || 0} identical-suppressed / ${t.rateDropped || 0} rate-capped drops / ${t.sendFailed || 0} send failures\n` +
         `Top HN triggers : ${topHN}\n` +
         `New contacts    : ${(ds.newContacts || []).length}`
     )

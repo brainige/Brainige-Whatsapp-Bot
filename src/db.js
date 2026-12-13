@@ -2,9 +2,9 @@
 /* src/db.js — SQLite databases: conversations, knowledge, review queue. */
 
 const Database = require("better-sqlite3")
-const { PATHS, saveJSON } = require("./config")
-const state = require("./state")
+const { PATHS } = require("./config")
 const { logError } = require("./logging")
+const { publish } = require("./eventBus")
 
 const convoDB = new Database(PATHS.CONVO_DB)
 convoDB.prepare(`
@@ -17,6 +17,17 @@ convoDB.prepare(`
   )
 `).run()
 convoDB.prepare("CREATE INDEX IF NOT EXISTS idx_convo_user_ts ON conversations(user, timestamp)").run()
+// Durable pending admin alerts. Rows are deleted only after a real delivery;
+// bounded category/id reads keep pending volume on disk instead of in RAM.
+convoDB.prepare(`
+  CREATE TABLE IF NOT EXISTS notification_queue(
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    text     TEXT NOT NULL,
+    ts       INTEGER NOT NULL
+  )
+`).run()
+convoDB.prepare("CREATE INDEX IF NOT EXISTS idx_notification_queue_category_id ON notification_queue(category, id)").run()
 
 let _knowledgeNeedsRebuild = true
 const knowledgeDB = (() => {
@@ -34,12 +45,11 @@ const knowledgeDB = (() => {
     // rather than serve a mixed brain. knowledge.json is never touched, so
     // nothing is lost — restart once the lock clears.
     //
-    // If knowledge.db and knowledge.json are exactly similar, no rebuild:
-    // the wipe+rebuild only happens when knowledge.json's CONTENT hash or
-    // the table's row count no longer match the fingerprint of the last build
-    // (stored in the meta table). On a warm boot the rebuild is skipped.
-    // boot the table is provably identical to the JSON — the rebuild is
-    // skipped entirely and startup drops from seconds to milliseconds.
+    // Hash + row count are ONLY a conservative pre-wipe check. A mismatch
+    // wipes early; a match keeps the rows until buildKnowledgeDB() verifies
+    // the source-owned message/reply/vector projection. Hash + count alone
+    // never proves equality, so uses/embedding-only changes stay cheap while
+    // same-count source tampering is repaired before the warm skip.
     const fs = require("fs-extra")
     const { sha256File } = require("./util")
     const fatal = (e) => {
@@ -104,7 +114,7 @@ reviewDB.prepare(`
 
 // WAL journal mode + NORMAL sync for all three databases — no disk-fsync on
 // every message insert. Creates transient -wal/-shm sidecar files
-// (checkpointed on clean close; !backup checkpoints explicitly).
+// (checkpointed on clean close; !backup uses SQLite's consistent online backup API).
 // Crash-safety is preserved: SQLite recovers the WAL on open.
 for (const dbw of [convoDB, knowledgeDB, reviewDB]) {
     try { dbw.pragma("journal_mode = WAL"); dbw.pragma("synchronous = NORMAL") } catch { }
@@ -118,26 +128,81 @@ const reviewFindByQuestionStmt = reviewDB.prepare("SELECT id FROM pending WHERE 
 const reviewInsertStmt = reviewDB.prepare(
     "INSERT INTO pending(question, answer, context, timestamp) VALUES(?, ?, ?, ?)"
 )
+const notificationAddStmt = convoDB.prepare("INSERT INTO notification_queue(category, text, ts) VALUES(?, ?, ?)")
+const notificationCategoriesStmt = convoDB.prepare("SELECT DISTINCT category FROM notification_queue ORDER BY category")
+const notificationNextStmt = convoDB.prepare("SELECT id, category, text, ts FROM notification_queue WHERE category = ? ORDER BY id ASC LIMIT ?")
+const notificationDeleteStmt = convoDB.prepare("DELETE FROM notification_queue WHERE id = ?")
+const notificationCountAllStmt = convoDB.prepare("SELECT COUNT(*) AS c FROM notification_queue")
+const notificationCountCategoryStmt = convoDB.prepare("SELECT COUNT(*) AS c FROM notification_queue WHERE category = ?")
 
-function reviewQueueCount() {
-    try { return reviewDB.prepare("SELECT COUNT(*) as c FROM pending").get().c } catch { return 0 }
+function notificationAdd(category, text) {
+    const value = String(text == null ? "" : text)
+    if (!value.trim()) return null
+    return notificationAddStmt.run(String(category || "General"), value, Date.now()).lastInsertRowid
 }
-function reviewNext() {
-    try { return reviewDB.prepare("SELECT * FROM pending ORDER BY id ASC LIMIT 1").get() || null } catch { return null }
+function notificationCategories() {
+    return notificationCategoriesStmt.all().map(row => row.category)
 }
-function reviewAdd(q, a, ctx) {
+function notificationNext(category, limit) {
+    const bounded = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 50))
+    return notificationNextStmt.all(category, bounded)
+}
+function notificationDelete(ids) {
+    const unique = [...new Set((ids || []).filter(id => Number.isSafeInteger(id) && id > 0))]
+    if (!unique.length) return 0
+    const tx = convoDB.transaction(() => {
+        let removed = 0
+        for (const id of unique) removed += notificationDeleteStmt.run(id).changes
+        return removed
+    })
+    return tx()
+}
+function notificationPendingCount(category) {
+    return category === undefined
+        ? notificationCountAllStmt.get().c
+        : notificationCountCategoryStmt.get(category).c
+}
+
+const REVIEW_STORE_UNAVAILABLE = "review_store_unavailable"
+function reviewStoreFailure(operation, error) {
+    logError(`db.${operation}`, "review queue storage operation failed", error)
+    return { ok: false, code: REVIEW_STORE_UNAVAILABLE }
+}
+function reviewQueueCountResult() {
+    try { return { ok: true, value: reviewDB.prepare("SELECT COUNT(*) as c FROM pending").get().c } }
+    catch (e) { return reviewStoreFailure("reviewQueueCount", e) }
+}
+function reviewNextResult() {
+    try { return { ok: true, value: reviewDB.prepare("SELECT * FROM pending ORDER BY id ASC LIMIT 1").get() || null } }
+    catch (e) { return reviewStoreFailure("reviewNext", e) }
+}
+function reviewAddResult(q, a, ctx) {
     try {
         // Duplicate suppression — the same question pending
         // twice never creates a second row (was: 10 asks = 10 rows + 10 notifications).
         const dup = reviewFindByQuestionStmt.get(q)
-        if (dup) return { id: dup.id, deduped: true }
+        if (dup) return { ok: true, value: { id: dup.id, deduped: true } }
         const info = reviewInsertStmt.run(q, a, ctx || "", Date.now())
-        return { id: info.lastInsertRowid, deduped: false }
-    } catch { return null }
+        const value = { id: info.lastInsertRowid, deduped: false }
+        publish("review", { action: "added", id: value.id, deduped: false })
+        return { ok: true, value }
+    } catch (e) { return reviewStoreFailure("reviewAdd", e) }
 }
-function reviewDelete(id) {
-    try { reviewDB.prepare("DELETE FROM pending WHERE id = ?").run(id); return true } catch { return false }
+function reviewDeleteResult(id) {
+    try {
+        const info = reviewDB.prepare("DELETE FROM pending WHERE id = ?").run(id)
+        const removed = info.changes > 0
+        if (removed) publish("review", { action: "deleted", id })
+        return { ok: true, value: removed }
+    } catch (e) { return reviewStoreFailure("reviewDelete", e) }
 }
+
+// Legacy shapes remain for compatibility, but failures are now logged and all
+// active operator paths use the typed results above instead of false-empty values.
+function reviewQueueCount() { const result = reviewQueueCountResult(); return result.ok ? result.value : 0 }
+function reviewNext() { const result = reviewNextResult(); return result.ok ? result.value : null }
+function reviewAdd(q, a, ctx) { const result = reviewAddResult(q, a, ctx); return result.ok ? result.value : null }
+function reviewDelete(id) { const result = reviewDeleteResult(id); return result.ok ? result.value : false }
 
 function saveConversation(user, msg, direction) {
     try {
@@ -155,5 +220,7 @@ module.exports = {
     convoDB, knowledgeDB, reviewDB,
     getKnowledgeNeedsRebuild,
     reviewQueueCount, reviewNext, reviewAdd, reviewDelete,
+    reviewQueueCountResult, reviewNextResult, reviewAddResult, reviewDeleteResult,
+    notificationAdd, notificationCategories, notificationNext, notificationDelete, notificationPendingCount,
     saveConversation, closeAllDatabases
 }

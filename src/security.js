@@ -17,8 +17,26 @@ const state = require("./state")
 const { sleep } = require("./util")
 const { notifyAdmin, notifyAdminBatched } = require("./notify")
 const { logError } = require("./logging")
+const { publish } = require("./eventBus")
 
 const URL_CACHE_MAX = 500
+const URL_CACHE_MAX_AGE_MS = 5 * 60 * 1000
+function verdictCacheTtlMs(headers) {
+    let value = ""
+    if (headers && typeof headers.get === "function") value = headers.get("cache-control") || ""
+    else if (headers) {
+        const key = Object.keys(headers).find(name => name.toLowerCase() === "cache-control")
+        if (key) value = headers[key]
+    }
+    const directives = String(value || "").split(",").map(part => part.trim().toLowerCase()).filter(Boolean)
+    if (!directives.includes("public")) return 0
+    if (["no-store", "no-cache", "must-revalidate", "private"].some(name => directives.includes(name))) return 0
+    const maxAge = directives.find(part => part.startsWith("max-age="))
+    if (!maxAge) return 0
+    const seconds = Number(maxAge.slice("max-age=".length).replace(/^"|"$/g, ""))
+    if (!Number.isFinite(seconds) || seconds <= 0) return 0
+    return Math.min(Math.floor(seconds * 1000), URL_CACHE_MAX_AGE_MS)
+}
 const vtBucket = state.vtBucket
 
 /* S2 fix (ReDoS): the scan budget. Only the first URL_SCAN_MAX_CHARS
@@ -82,8 +100,10 @@ const BARE_URL_TLDS = [
     "sbs", "page", "one", "pro", "wiki", "vip", "tech", "zone", "click", "today"
 ]
 const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-const SHORTENER_RE = new RegExp(`(?:${URL_SHORTENERS.map(escRe).join("|")})(?:/[^\\s<>"']*)?`, "gi")
-const BARE_DOMAIN_RE = new RegExp(`\\b[a-z0-9][a-z0-9-]*(?:\\.[a-z0-9-]+)*\\.(?:${BARE_URL_TLDS.join("|")})(?:/[^\\s<>"']*)?`, "gi")
+// Match a complete shortener hostname, never a substring inside another host
+// (for example, rabbit.ly must not be truncated to bit.ly).
+const SHORTENER_RE = new RegExp(`(?<![a-z0-9.-])(?:${URL_SHORTENERS.map(escRe).join("|")})(?![a-z0-9.-])(?:/[^\\s<>"']*)?`, "gi")
+const BARE_DOMAIN_RE = new RegExp(`\\b[a-z0-9][a-z0-9-]*(?:\\.[a-z0-9-]+)*\\.(?:${BARE_URL_TLDS.join("|")})(?![a-z0-9.-])(?:/[^\\s<>"']*)?`, "gi")
 /* Bounded flat pattern (no catastrophic backtracking): the local part is
    length-capped, so a long run of dots/hyphens without an "@" can no longer
    make the engine re-try every start position — one 64KB spam message used
@@ -113,12 +133,24 @@ function urlDedupeKey(normalized) {
     } catch { return normalized }
 }
 
+function maskURLMatches(text, onMatch) {
+    let masked = String(text)
+    if (masked.length > URL_SCAN_MAX_CHARS) masked = masked.slice(0, URL_SCAN_MAX_CHARS)   // S2 fix: the scan budget
+    const consume = match => {
+        if (onMatch) onMatch(match)
+        return " "
+    }
+    masked = masked.replace(EMAIL_RE, " ")   // e-mail ≠ link
+    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, consume)
+    masked = masked.replace(SHORTENER_RE, consume)
+    masked = masked.replace(BARE_DOMAIN_RE, consume)
+    return masked
+}
+
 /* All URLs found in the text, NORMALIZED (https:// prefixed, trailing junk
    stripped) and de-duplicated — ready for scanning and the ledger. */
 function extractURLs(text) {
     if (!text) return []
-    let masked = String(text)
-    if (masked.length > URL_SCAN_MAX_CHARS) masked = masked.slice(0, URL_SCAN_MAX_CHARS)   // S2 fix: the scan budget
     const found = []
     const seen = new Set()
     const add = raw => {
@@ -129,10 +161,7 @@ function extractURLs(text) {
         seen.add(key)
         found.push(n)
     }
-    masked = masked.replace(EMAIL_RE, " ")   // e-mail ≠ link
-    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, m => { add(m); return " " })
-    masked = masked.replace(SHORTENER_RE, m => { add(m); return " " })
-    masked = masked.replace(BARE_DOMAIN_RE, m => { add(m); return " " })
+    maskURLMatches(text, add)
     return found
 }
 
@@ -140,13 +169,7 @@ function extractURLs(text) {
    what the sender actually said besides the link(s). */
 function stripURLs(text) {
     if (!text) return ""
-    let out = String(text)
-    if (out.length > URL_SCAN_MAX_CHARS) out = out.slice(0, URL_SCAN_MAX_CHARS)   // S2 fix: same budget
-    out = out.replace(EMAIL_RE, " ")
-    out = out.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, " ")
-    out = out.replace(SHORTENER_RE, " ")
-    out = out.replace(BARE_DOMAIN_RE, " ")
-    return out
+    return maskURLMatches(text)
 }
 
 /* ── A1 fix: hostname-based trusted-domain check ──────────
@@ -197,7 +220,12 @@ async function getContactName(jid) {
 }
 
 function appendLinkLedger(entry) {
-    try { fs.appendFileSync(PATHS.LINKS_LEDGER, JSON.stringify(entry) + "\n") } catch (e) { logError("security.appendLinkLedger", "links.jsonl append failed", e) }
+    try {
+        const line = JSON.stringify(entry)
+        const sourceOffset = fs.existsSync(PATHS.LINKS_LEDGER) ? fs.statSync(PATHS.LINKS_LEDGER).size : 0
+        fs.appendFileSync(PATHS.LINKS_LEDGER, line + "\n")
+        publish("vt", { ...entry, sourceOffset, line })
+    } catch (e) { logError("security.appendLinkLedger", "links.jsonl append failed", e) }
 }
 
 function buildLinkEntry(url, jid, contactName, chatType, chatName, verdict) {
@@ -213,11 +241,11 @@ function buildLinkEntry(url, jid, contactName, chatType, chatName, verdict) {
 }
 
 /* ── VirusTotal check with ledger + admin-only flags ── */
-async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chatName) {
+async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatType, chatName) {
     // No API key configured — record as not_checked, no scan.
     if (!VT_API_KEY) {
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
-        return true
+        return { allow: true, verdict: "not_checked", reason: "no_api_key" }
     }
 
     // A1 fix: trusted domains are declared safe by hostname — never by substring.
@@ -225,7 +253,7 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
         // Trusted-SAFE checks are SILENT —
         // ledger only. The old per-link admin message was pure spam.
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "safe"))
-        return true
+        return { allow: true, verdict: "safe", reason: "trusted" }
     }
 
     const lurl = url.toLowerCase()
@@ -233,12 +261,15 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
 
     if (state.urlCache.has(cacheKey)) {
         const c = state.urlCache.get(cacheKey)
-        if (Date.now() - c.time < 86400000) {
+        // Older in-memory entries had no directive TTL; cap them at the same
+        // small bound rather than trusting the previous 24-hour assumption.
+        const ttlMs = Number.isFinite(c.ttlMs) ? c.ttlMs : URL_CACHE_MAX_AGE_MS
+        if (Number.isFinite(c.time) && ttlMs > 0 && Date.now() - c.time < ttlMs) {
             appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, c.safe ? "safe" : "malicious"))
             // Cached-SAFE is silent; a cached
             // UNSAFE verdict is now notified IMMEDIATELY (it never was before).
             if (!c.safe) notifyAdmin(`🚨 UNSAFE link (cached verdict)${sourceLabel ? `\nFrom: ${sourceLabel}` : ""}:\n${url}\nNo reply was sent to the contact.`)
-            return c.safe
+            return { allow: c.safe, verdict: c.safe ? "safe" : "malicious", reason: "cached" }
         }
         state.urlCache.delete(cacheKey)
     }
@@ -249,7 +280,7 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
            Ledger it and tell the owner immediately (never silent). */
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
         notifyAdmin(`⚠️ VirusTotal wait queue is full — a link from ${sourceLabel || "a sender"} was NOT scanned (ledgered not_checked):\n${url}`)
-        return true
+        return { allow: false, verdict: "not_checked", reason: "vt_queue_full" }
     }
 
     const MAX_RETRIES = 3
@@ -268,8 +299,15 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
             )
             const stats = report.data.data.attributes.stats
             const safe = !(stats.malicious >= 1 || stats.suspicious > 0)
-            if (state.urlCache.size >= URL_CACHE_MAX) state.urlCache.delete(state.urlCache.keys().next().value)
-            state.urlCache.set(cacheKey, { safe, time: Date.now() })
+            const ttlMs = verdictCacheTtlMs(report.headers)
+            if (ttlMs > 0) {
+                if (state.urlCache.size >= URL_CACHE_MAX) state.urlCache.delete(state.urlCache.keys().next().value)
+                state.urlCache.set(cacheKey, { safe, time: Date.now(), ttlMs })
+            } else {
+                // Missing, negative, private, or malformed freshness metadata
+                // fails closed: this verdict must be checked again next time.
+                state.urlCache.delete(cacheKey)
+            }
             appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, safe ? "safe" : "malicious"))
             if (!safe) {
                 // A fresh UNSAFE verdict is notified IMMEDIATELY — before,
@@ -278,7 +316,7 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
             } else {
                 notifyAdminBatched("Safe link scans", `✅ SAFE ${url}${sourceLabel ? ` (from ${sourceLabel})` : ""}`)
             }
-            return safe
+            return { allow: safe, verdict: safe ? "safe" : "malicious", reason: "virustotal" }
         } catch (e) {
             console.log(`⚠️  VT ERROR (attempt ${attempt}/${MAX_RETRIES}):`, e.message)
             if (attempt < MAX_RETRIES) await sleep(1000 * Math.pow(2, attempt - 1))
@@ -289,10 +327,17 @@ async function checkURL(url, sourceLabel, senderJid, contactName, chatType, chat
     appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
     console.log(`⚠️  VT: All retries failed for ${lurl.substring(0, 60)} — allowing (fail open)`)
     notifyAdmin(`🚨 VirusTotal unreachable (fail-open): this link was NOT scanned:\n${url}${sourceLabel ? `\nFrom: ${sourceLabel}` : ""}\nIt was allowed through — treat unknown links with care.`)
-    return true
+    return { allow: true, verdict: "not_checked", reason: "vt_unavailable" }
+}
+
+// Backward-compatible boolean API for existing callers and tests. The message
+// handler uses checkURLDetailed so unchecked queue overflow cannot look safe.
+async function checkURL(...args) {
+    const result = await checkURLDetailed(...args)
+    return result.allow
 }
 
 module.exports = {
     vtAcquire, vtInitForTests, extractURLs, stripURLs, isTrustedURL, getHostname,
-    getContactName, appendLinkLedger, buildLinkEntry, checkURL, URL_SCAN_MAX_CHARS
+    getContactName, appendLinkLedger, buildLinkEntry, checkURLDetailed, checkURL, verdictCacheTtlMs, URL_SCAN_MAX_CHARS
 }

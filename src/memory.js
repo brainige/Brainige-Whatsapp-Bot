@@ -89,7 +89,7 @@ function getUserProfile(user) {
     // Built on first read per message cycle (updateConvoMemory nulls it)
     // — silent paths never pay for it. Same inputs → same output.
     if (!ctx.profile) ctx.profile = buildUserProfile(ctx.messages)
-    return ctx.profile || null
+    return ctx.profile
 }
 
 function hasActiveContext(user) {
@@ -116,6 +116,13 @@ const { logError } = require("./logging")
    dirty here and flushed by the 30s timer (startFlushTimer) + on shutdown.
    The per-chat .txt logs and conversations.db still record every message
    immediately — that was the owner's explicit requirement. */
+let memoryRevision = 0
+let memoryFlushChain = Promise.resolve()
+function markPersistentMemoryDirty() {
+    memoryRevision++
+    state.memoryDirty = true
+}
+
 function updatePersistentMemory(user, rawMsg, intent) {
     if (!state.persistentMemory[user])
         state.persistentMemory[user] = { history: [], intent: null, lastSeen: 0 }
@@ -123,19 +130,28 @@ function updatePersistentMemory(user, rawMsg, intent) {
     if (state.persistentMemory[user].history.length > 50) state.persistentMemory[user].history.shift()
     state.persistentMemory[user].intent = intent
     state.persistentMemory[user].lastSeen = Date.now()
-    state.memoryDirty = true
+    markPersistentMemoryDirty()
 }
 
-/* Flush from the 30s timer. On failure the dirty flag STAYS set, so the
-   next tick retries — one transient hiccup never silently drops memory. */
-async function flushPersistentMemory() {
-    if (!state.memoryDirty) return
-    try {
-        await saveJSONAsync(PATHS.MEMORY, state.persistentMemory)
-        state.memoryDirty = false
-    } catch (e) {
-        logError("memory.flushPersistentMemory", "chat_memory.json flush failed — will retry next tick", e)
-    }
+/* Serialize all timer/shutdown flushes. Clear dirty only when no newer
+   revision arrived during the write; otherwise the next call retries the
+   newer state. Failures keep dirty set and do not poison the shared chain. */
+function flushPersistentMemory(options) {
+    const force = !!(options && options.force)
+    const run = memoryFlushChain.then(async () => {
+        if (!force && !state.memoryDirty) return false
+        const revisionAtStart = memoryRevision
+        try {
+            await saveJSONAsync(PATHS.MEMORY, state.persistentMemory)
+            if (memoryRevision === revisionAtStart) state.memoryDirty = false
+            return true
+        } catch (e) {
+            logError("memory.flushPersistentMemory", "chat_memory.json flush failed — will retry next tick", e)
+            return false
+        }
+    })
+    memoryFlushChain = run
+    return run
 }
 
 /* One shared flush timer. Each store runs in its own try/catch, so a
@@ -183,7 +199,7 @@ function pruneInactivePersistentUsers() {
     for (const [u, d] of Object.entries(state.persistentMemory || {})) {
         if (!d || !d.lastSeen || d.lastSeen < cutoff) { delete state.persistentMemory[u]; n++ }
     }
-    if (n > 0) state.memoryDirty = true
+    if (n > 0) markPersistentMemoryDirty()
     return n
 }
 

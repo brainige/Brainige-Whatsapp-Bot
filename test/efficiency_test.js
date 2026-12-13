@@ -9,8 +9,8 @@
      "vector" field is dropped — rebuilt from text every boot); the embedding
      cache is the compact base64 format, capped at 25,000, flushed on the 30s
      timer + shutdown instead of inline on every commit
-   - knowledge.db is only wiped+rebuilt when the file's content hash or the
-     row count no longer match the last build's fingerprint (meta table)
+   - knowledge.db warm skips require the file fingerprint plus exact
+     source-owned message/reply/vector rows; uses/embeddings stay runtime-only
    - media older than 60 days is deleted (chat-log lines keep the record
      forever); inactive chat_memory users are pruned; conversations.db keeps
      everything
@@ -319,6 +319,27 @@ async function main() {
     /* ═══════════ static checks against bot.js ═══════════ */
     console.log("\n── Chrome flags + boot-time model load (static) ──")
     const botSrc = fs.readFileSync(path.join(PROJ, "bot.js"), "utf8")
+    const clientOptionsAt = botSrc.indexOf("const client = new Client({")
+    const authTimeoutAt = botSrc.indexOf("authTimeoutMs:", clientOptionsAt)
+    const puppeteerOptionsAt = botSrc.indexOf("puppeteer: {", clientOptionsAt)
+    const puppeteerArgsAt = botSrc.indexOf("args: [", puppeteerOptionsAt)
+    check("WhatsApp auth wait allows 180s for slow QR startup",
+        clientOptionsAt >= 0 && authTimeoutAt > clientOptionsAt && puppeteerOptionsAt > authTimeoutAt &&
+        botSrc.slice(authTimeoutAt, puppeteerOptionsAt).includes("180000"))
+    check("auth timeout belongs to Client options, not Puppeteer",
+        puppeteerOptionsAt >= 0 && puppeteerArgsAt > puppeteerOptionsAt &&
+        !botSrc.slice(puppeteerOptionsAt, puppeteerArgsAt).includes("authTimeoutMs"))
+    const startupWatchdogAt = botSrc.indexOf("reconnect.armReadyWatchdog(false)")
+    const initialInitializeAt = botSrc.indexOf("await initialClient.initialize()")
+    check("initial startup watchdog is armed before initialize",
+        startupWatchdogAt >= 0 && initialInitializeAt > startupWatchdogAt)
+    const dashboardStartAt = botSrc.indexOf("await dashboard.start()")
+    const initialClientAt = botSrc.indexOf("const initialClient = createAndBindClient()")
+    check("bot awaits dashboard startup before creating the WhatsApp client",
+        dashboardStartAt >= 0 && initialClientAt > dashboardStartAt)
+    check("notification ready/shutdown flushes are awaited and shutdown is bounded",
+        botSrc.includes("const flushed = await flushPendingNotices()") &&
+        botSrc.includes("waitForSends: true") && botSrc.includes("await Promise.race([") && botSrc.includes("8500"))
     check("Chrome hardening flags present",
         botSrc.includes("--disable-extensions") && botSrc.includes("--disable-features=Translate,OptimizationHints,MediaRouter"))
     check("puppeteer protocolTimeout set", botSrc.includes("protocolTimeout"))

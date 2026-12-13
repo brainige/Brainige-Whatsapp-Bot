@@ -1,17 +1,22 @@
 "use strict"
 /* src/notify.js — admin console: self-chat channel, notifications, admin checks.
-   LOW-priority notifications now coalesce into one summary per category,
-   flushed every NOTIFY_BATCH_MS (and on shutdown) — each notification is
-   itself an outbound WhatsApp message, and the old
-   one-message-per-link-check / per-media-message / per-review-entry flow
-   flooded the only control channel.
-   Safety-critical messages (unsafe links, auth failures, corruption alerts,
-   QR needed, pause triggers, digest) stay on notifyAdmin = immediate. */
+   Low-priority notices coalesce into bounded summaries. Undelivered immediate
+   and batched alerts live in SQLite, not a growing RAM queue, and are deleted
+   only after a real delivery. Online safety alerts still send immediately. */
 
 const state = require("./state")
 const { ADMIN, NOTIFY_BATCH_MS, NOTIFY_BATCH_MAX_LINES } = require("./config")
 const { logAdminActivity, logError } = require("./logging")
 const { preRegisterBotText, trackBotReply } = require("./tracking")
+const {
+    notificationAdd, notificationCategories, notificationNext,
+    notificationDelete, notificationPendingCount: countPendingRows
+} = require("./db")
+
+const BATCH_READ_MAX = 50
+const activeSends = new Set()
+const inFlightNotificationIds = new Set()
+let flushPromise = null
 
 function isAdminChannel(user, message) {
     if (message && message.fromMe) {
@@ -26,51 +31,126 @@ function isAdminChannel(user, message) {
 
 function sendNow(text) {
     logAdminActivity(`[NOTIFY] ${text}`)
-    if (!(state.adminClient && state.selfChatId)) return true   // no client yet → treated as delivered
+    const promise = (async () => {
+        if (!(state.adminClient && state.selfChatId)) return false
+        try {
+            preRegisterBotText(text)
+            const chat = await state.adminClient.getChatById(state.selfChatId)
+            const sent = await chat.sendMessage(text)
+            trackBotReply(sent, text)
+            return true
+        } catch (e) {
+            logError("notify.sendNow", "admin message send failed", e, { quiet: true })
+            return false
+        }
+    })()
+    activeSends.add(promise)
+    promise.then(
+        () => { activeSends.delete(promise) },
+        () => { activeSends.delete(promise) }
+    )
+    return promise
+}
+
+function persistNotification(category, text) {
     try {
-        preRegisterBotText(text)
-        state.adminClient.getChatById(state.selfChatId)
-            .then(chat => chat.sendMessage(text))
-            .then(sent => trackBotReply(sent, text))
-            .catch(e => logError("notify.sendNow", "admin message send failed", e, { quiet: true }))
-        return true
+        return notificationAdd(category, text)
     } catch (e) {
-        logError("notify.sendNow", "admin send setup failed", e, { quiet: true })
-        return false
+        logError("notify.persistNotification", `could not persist ${category} alert`, e)
+        return null
     }
 }
 
-function notifyAdmin(text) { sendNow(text) }
-
-/* Coalesced low-priority notification — merged into ONE message per
-   category by the batch timer / shutdown. The full line still reaches the
-   admin log immediately (audit trail), only the WhatsApp send waits. */
-const batched = new Map()      // category label -> [text lines]
-const BATCH_KEEP_MAX = 50      // never let a category grow unbounded
+async function notifyAdmin(text) {
+    // Persist BEFORE attempting delivery, so even a shutdown timeout cannot
+    // strand an in-flight safety alert only in RAM. Flushes skip this ID until
+    // the real attempt finishes, then success deletes it and failure leaves it.
+    const pendingId = persistNotification("Safety alerts", text)
+    if (pendingId !== null) inFlightNotificationIds.add(pendingId)
+    try {
+        const delivered = await sendNow(text)
+        if (delivered) {
+            if (pendingId !== null) {
+                try { notificationDelete([pendingId]) }
+                catch (e) { logError("notify.notifyAdmin", "delivered alert could not be deleted from the queue", e, { quiet: true }) }
+            }
+            return true
+        }
+        return false
+    } finally {
+        if (pendingId !== null) inFlightNotificationIds.delete(pendingId)
+    }
+}
 
 function notifyAdminBatched(category, text) {
-    logAdminActivity(`[NOTIFY-QUEUED ${category}] ${text}`)
-    if (!batched.has(category)) batched.set(category, [])
-    const lines = batched.get(category)
-    if (lines.length < BATCH_KEEP_MAX) lines.push(String(text).substring(0, 200))
+    const line = String(text == null ? "" : text).substring(0, 200)
+    logAdminActivity(`[NOTIFY-QUEUED ${category}] ${line}`)
+    return persistNotification(category, line) !== null
 }
 
-function flushPending() {
-    for (const [category, lines] of batched) {
-        if (lines.length === 0) continue
-        const shown = lines.slice(0, NOTIFY_BATCH_MAX_LINES)
-        const more = lines.length - shown.length
-        const summary =
-            `📬 ${category} — ${lines.length} in the last ${Math.round(NOTIFY_BATCH_MS / 60000)} min:\n` +
-            shown.join("\n") + (more > 0 ? `\n… +${more} more` : "")
-        if (sendNow(summary)) batched.set(category, [])   // sent (or no client) → clear; a FAILED send keeps the lines for the next flush
+function pendingNotificationCount() {
+    try { return countPendingRows() }
+    catch { return null }
+}
+
+async function waitForActiveSends(timeoutMs) {
+    if (activeSends.size === 0) return
+    let timer = null
+    try {
+        await Promise.race([
+            Promise.allSettled([...activeSends]),
+            new Promise(resolve => { timer = setTimeout(resolve, timeoutMs) })
+        ])
+    } finally {
+        if (timer) clearTimeout(timer)
     }
+}
+
+async function flushPending(options) {
+    const opts = options || {}
+    if (flushPromise) {
+        await flushPromise
+    } else {
+        const operation = (async () => {
+            try {
+                for (const category of notificationCategories()) {
+                    const rows = notificationNext(category, BATCH_READ_MAX)
+                        .filter(row => !inFlightNotificationIds.has(row.id))
+                    if (rows.length === 0) continue
+                    const shown = rows.slice(0, NOTIFY_BATCH_MAX_LINES)
+                    const more = rows.length - shown.length
+                    const summary =
+                        `📬 ${category} — ${rows.length} pending (${Math.round(NOTIFY_BATCH_MS / 60000)}-min batch):\n` +
+                        shown.map(row => row.text).join("\n") + (more > 0 ? `\n… +${more} more` : "")
+                    if (await sendNow(summary)) {
+                        // At-least-once delivery: deletion follows real success.
+                        // A crash between these steps can repeat a summary, never lose it.
+                        notificationDelete(rows.map(row => row.id))
+                    }
+                }
+            } catch (e) {
+                logError("notify.flushPending", "notification flush failed", e, { quiet: true })
+            }
+        })()
+        flushPromise = operation
+        try { await operation }
+        finally { if (flushPromise === operation) flushPromise = null }
+    }
+
+    if (opts.waitForSends) {
+        const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs >= 0 ? opts.timeoutMs : 8000
+        await waitForActiveSends(timeoutMs)
+    }
+    return { pending: pendingNotificationCount(), activeSends: activeSends.size }
 }
 
 function startNotifyBatchTimer() {
     setInterval(() => {
-        try { flushPending() } catch (e) { logError("notify.startNotifyBatchTimer", "batch flush failed", e, { quiet: true }) }
+        flushPending().catch(e => logError("notify.startNotifyBatchTimer", "batch flush failed", e, { quiet: true }))
     }, NOTIFY_BATCH_MS)
 }
 
-module.exports = { isAdminChannel, notifyAdmin, notifyAdminBatched, flushPending, startNotifyBatchTimer }
+module.exports = {
+    isAdminChannel, notifyAdmin, notifyAdminBatched, flushPending,
+    pendingNotificationCount, startNotifyBatchTimer
+}
