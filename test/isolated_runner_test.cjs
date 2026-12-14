@@ -149,6 +149,33 @@ test("a failing child returns its real non-zero status", () => {
     assert.equal(result.status, 7)
 })
 
+test("temporary workspaces resolve linked temp roots to their real paths", async () => {
+    const tools = requireRunner()
+    const fixture = temporaryDirectory("canonical-workspace")
+    const target = path.join(fixture, "target")
+    const alias = path.join(fixture, "alias")
+    const originalTmpdir = os.tmpdir
+    try {
+        fs.mkdirSync(target, { recursive: true })
+        execFileSync(process.execPath, [
+            path.join(__dirname, "fixtures", "make_link.cjs"),
+            target,
+            alias,
+        ], { env: { ...process.env, NODE_OPTIONS: "" }, stdio: "pipe" })
+        os.tmpdir = () => alias
+        await tools.withWorkspace(async workspace => {
+            // macOS normally exposes /var/... while the real path is
+            // /private/var/.... Permission grants and module loading must use
+            // the same canonical path on every platform.
+            assert.equal(workspace, fs.realpathSync(workspace))
+            assert.equal(workspace.startsWith(fs.realpathSync(target) + path.sep), true)
+        })
+    } finally {
+        os.tmpdir = originalTmpdir
+        removeDirectory(fixture)
+    }
+})
+
 test("temporary workspaces are removed after success and failure", async () => {
     const tools = requireRunner()
     let successfulRoot = null

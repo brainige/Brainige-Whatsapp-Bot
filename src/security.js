@@ -44,6 +44,7 @@ const vtBucket = state.vtBucket
    live in the first few hundred characters, and this keeps one huge
    spam message from blocking the single Node event loop. The handler
    tells the owner when a message crossed this budget. */
+const VT_ANALYSIS_MAX_POLLS = 2
 const URL_SCAN_MAX_CHARS = 4000
 
 /* A REAL rate limiter, free-tier safe: outbound VirusTotal calls are strictly
@@ -84,9 +85,10 @@ function vtAcquire() {
      2. known URL-shortener hosts, scheme-less (bit.ly, t.co, ...)
      3. bare domains ending in a known site TLD (com, xyz, in, io, ...)
    Trailing punctuation (., ! ? ) ] } ' ") is stripped, scheme-less matches
-   get an https:// prefix so new URL() can parse them, duplicates collapse by
-   host+path (www.b.com ≡ b.com), and e-mail addresses are masked first so
-   they are never treated as links. */
+   get an https:// prefix so new URL() can parse them. Explicit URLs are
+   captured before e-mail masking so userinfo cannot erase the real host.
+   Dedupe preserves scheme/port/path/query/fragment; only www host aliases
+   collapse (www.b.com ≡ b.com). Plain e-mail addresses are never links. */
 
 const URL_SHORTENERS = [
     "bit.ly", "t.co", "tinyurl.com", "cutt.ly", "is.gd", "rb.gy", "ow.ly",
@@ -115,7 +117,16 @@ function normalizeURL(raw) {
     s = s.replace(/[.,!?)\]}'"]+$/g, "")   // trailing punctuation is never part of the URL
     if (!s) return null
     if (!/^https?:\/\//i.test(s)) s = "https://" + s
-    try { new URL(s).hostname } catch { return null }   // unparseable → not a URL
+    try {
+        const u = new URL(s)
+        if (u.username || u.password) {
+            // Scan the real destination without sending URL credentials to VT
+            // or storing them in links.jsonl.
+            u.username = ""
+            u.password = ""
+            return u.href
+        }
+    } catch { return null }   // unparseable → not a URL
     return s
 }
 
@@ -129,7 +140,8 @@ function urlDedupeKey(normalized) {
         const u = new URL(normalized)
         let host = u.hostname.toLowerCase()
         if (host.startsWith("www.")) host = host.slice(4)
-        return host + u.pathname + u.search
+        const port = u.port ? `:${u.port}` : ""
+        return `${u.protocol}//${host}${port}${u.pathname}${u.search}${u.hash}`
     } catch { return normalized }
 }
 
@@ -140,8 +152,11 @@ function maskURLMatches(text, onMatch) {
         if (onMatch) onMatch(match)
         return " "
     }
+    // Capture complete URLs before masking e-mail addresses. Otherwise the
+    // userinfo part of https://user:secret@host/path is treated as an e-mail
+    // and the real destination can be lost or misidentified.
+    masked = masked.replace(/(?:https?:\/\/|(?<![\w.+-]@)www\.)[^\s<>"]+/gi, consume)
     masked = masked.replace(EMAIL_RE, " ")   // e-mail ≠ link
-    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, consume)
     masked = masked.replace(SHORTENER_RE, consume)
     masked = masked.replace(BARE_DOMAIN_RE, consume)
     return masked
@@ -274,8 +289,7 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
         state.urlCache.delete(cacheKey)
     }
 
-    const vtSlot = await vtAcquire()
-    if (!vtSlot) {
+    const queueFullResult = () => {
         /* The bounded wait queue is full — this link is NOT scanned.
            Ledger it and tell the owner immediately (never silent). */
         appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
@@ -286,20 +300,38 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
     const MAX_RETRIES = 3
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         try {
+            const postSlot = await vtAcquire()
+            if (!postSlot) return queueFullResult()
             const res = await axios.post(
                 "https://www.virustotal.com/api/v3/urls",
                 new URLSearchParams({ url }),
                 { headers: { "x-apikey": VT_API_KEY, "content-type": "application/x-www-form-urlencoded" }, timeout: VT_TIMEOUT_MS }
             )
             const id = res.data.data.id
-            await sleep(2000)
-            const report = await axios.get(
-                `https://www.virustotal.com/api/v3/analyses/${id}`,
-                { headers: { "x-apikey": VT_API_KEY }, timeout: VT_TIMEOUT_MS }
-            )
-            const stats = report.data.data.attributes.stats
+            let attributes = null
+            let reportHeaders = null
+            // VT documents queued/in-progress stats as empty/partial. Poll only
+            // the completed analysis for a verdict; the limiter spaces each GET.
+            // https://docs.virustotal.com/reference/analyses-object
+            for (let poll = 1; poll <= VT_ANALYSIS_MAX_POLLS; poll++) {
+                const reportSlot = await vtAcquire()
+                if (!reportSlot) return queueFullResult()
+                const report = await axios.get(
+                    `https://www.virustotal.com/api/v3/analyses/${id}`,
+                    { headers: { "x-apikey": VT_API_KEY }, timeout: VT_TIMEOUT_MS }
+                )
+                attributes = report.data.data.attributes
+                reportHeaders = report.headers
+                if (attributes.status === "completed") break
+            }
+            if (!attributes || attributes.status !== "completed") {
+                appendLinkLedger(buildLinkEntry(url, senderJid, contactName, chatType, chatName, "not_checked"))
+                notifyAdmin(`⚠️ VirusTotal analysis did not complete after ${VT_ANALYSIS_MAX_POLLS} polls (not_checked; fail-open):\n${url}\nIt was allowed through without a safe verdict.`)
+                return { allow: true, verdict: "not_checked", reason: "vt_incomplete" }
+            }
+            const stats = attributes.stats
             const safe = !(stats.malicious >= 1 || stats.suspicious > 0)
-            const ttlMs = verdictCacheTtlMs(report.headers)
+            const ttlMs = verdictCacheTtlMs(reportHeaders)
             if (ttlMs > 0) {
                 if (state.urlCache.size >= URL_CACHE_MAX) state.urlCache.delete(state.urlCache.keys().next().value)
                 state.urlCache.set(cacheKey, { safe, time: Date.now(), ttlMs })
