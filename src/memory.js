@@ -303,7 +303,7 @@ function getRegisteredFolderName(groupId, currentDisplay) {
     if (!groupId || !groupId.endsWith("@g.us")) return null
     const registry = state.settings.groupNames || {}
     if (currentDisplay) {
-        let clean = sanitizeFolderName(currentDisplay)
+        const clean = sanitizeFolderName(currentDisplay)
         const taken = new Set(Object.entries(registry).filter(([id]) => id !== groupId).map(([, v]) => v))
         let finalName = clean
         let suffix = 2

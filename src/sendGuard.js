@@ -21,7 +21,7 @@ const {
 /* Test-injectable knobs (same pattern as reconnect.js init): tests pass tiny
    values so pacing/caps are testable in milliseconds. Production reads the
    config tunables above. */
-let knobs = {
+const knobs = {
     gapMinMs: SEND_MIN_GAP_MS_MIN,
     gapMaxMs: SEND_MIN_GAP_MS_MAX,
     hourlyCap: SEND_HOURLY_CAP,
