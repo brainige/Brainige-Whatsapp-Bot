@@ -152,8 +152,11 @@ function maskURLMatches(text, onMatch) {
         if (onMatch) onMatch(match)
         return " "
     }
+    // Capture complete URLs before masking e-mail addresses. Otherwise the
+    // userinfo part of https://user:secret@host/path is treated as an e-mail
+    // and the real destination can be lost or misidentified.
+    masked = masked.replace(/(?:https?:\/\/|(?<![\w.+-]@)www\.)[^\s<>"]+/gi, consume)
     masked = masked.replace(EMAIL_RE, " ")   // e-mail ≠ link
-    masked = masked.replace(/(?:https?:\/\/|www\.)[^\s<>"]+/gi, consume)
     masked = masked.replace(SHORTENER_RE, consume)
     masked = masked.replace(BARE_DOMAIN_RE, consume)
     return masked
@@ -173,9 +176,9 @@ function extractURLs(text) {
         seen.add(key)
         found.push(n)
     }
-        maskURLMatches(text, add)
-        return found
-    }
+    maskURLMatches(text, add)
+    return found
+}
 
 /* The SAME matches, but removed from the text — lets the decision engine see
    what the sender actually said besides the link(s). */
@@ -306,6 +309,7 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
             )
             const id = res.data.data.id
             let attributes = null
+            let reportHeaders = null
             // VT documents queued/in-progress stats as empty/partial. Poll only
             // the completed analysis for a verdict; the limiter spaces each GET.
             // https://docs.virustotal.com/reference/analyses-object
@@ -317,6 +321,7 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
                     { headers: { "x-apikey": VT_API_KEY }, timeout: VT_TIMEOUT_MS }
                 )
                 attributes = report.data.data.attributes
+                reportHeaders = report.headers
                 if (attributes.status === "completed") break
             }
             if (!attributes || attributes.status !== "completed") {
@@ -326,7 +331,7 @@ async function checkURLDetailed(url, sourceLabel, senderJid, contactName, chatTy
             }
             const stats = attributes.stats
             const safe = !(stats.malicious >= 1 || stats.suspicious > 0)
-            const ttlMs = verdictCacheTtlMs(report.headers)
+            const ttlMs = verdictCacheTtlMs(reportHeaders)
             if (ttlMs > 0) {
                 if (state.urlCache.size >= URL_CACHE_MAX) state.urlCache.delete(state.urlCache.keys().next().value)
                 state.urlCache.set(cacheKey, { safe, time: Date.now(), ttlMs })

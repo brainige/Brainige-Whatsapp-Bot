@@ -44,7 +44,9 @@ function copyPublicProject(projectRoot, workspaceRoot) {
 }
 
 async function withWorkspace(run) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "brainige-isolated-"))
+    // Keep cwd, permission grants, and Node's realpath-based module loader on
+    // the same path (notably /var vs /private/var on macOS).
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "brainige-isolated-")))
     const workspace = path.join(root, "workspace")
     fs.mkdirSync(workspace, { recursive: true })
     fs.mkdirSync(path.join(root, "outside"), { recursive: true })

@@ -149,6 +149,12 @@ async function main() {
     check("no false positive on filenames", security.extractURLs("send photo.jpg and doc.pdf and memo.docx").length === 0)
     check("no false positive on plain numbers", security.extractURLs("it costs 3.5 out of 10").length === 0)
     check("an e-mail address is not a link", security.extractURLs("mail me at bob@example.com").length === 0)
+    check("a www host inside an e-mail address is not a link", security.extractURLs("mail me at bob@www.example.com").length === 0)
+    check("stripURLs masks a complete www e-mail address",
+        security.stripURLs("mail me at bob@www.example.com now").replace(/\s+/g, " ").trim() === "mail me at now")
+    urls = security.extractURLs("see https://user:p'ass@evil.com/phish now")
+    check("apostrophe userinfo keeps the real destination and strips credentials",
+        urls.length === 1 && urls[0] === "https://evil.com/phish")
     urls = security.extractURLs("see https://user@evil.com/phish now")
     check("a userinfo URL keeps its real destination host", urls.length === 1 && security.getHostname(urls[0]) === "evil.com")
     check("userinfo is removed before scanning and ledgering", urls.length === 1 && urls[0] === "https://evil.com/phish")
@@ -277,7 +283,7 @@ async function main() {
             axios.post = async () => ({ data: { data: { id: `f22-${++reportCalls}` } } })
             axios.get = async () => ({
                 headers: { "Cache-Control": "public, max-age=3600" },
-                data: { data: { attributes: { stats: { malicious: 0, suspicious: 0 } } } }
+                data: { data: { attributes: { status: "completed", stats: { malicious: 0, suspicious: 0 } } } }
             })
             await security.checkURLDetailed(cachedURL, "testg", TEST_USER, null, "dm", "")
             const cached = state.urlCache.get(new URL(cachedURL).href)
@@ -286,7 +292,7 @@ async function main() {
             check("a fresh public cache hit avoids a second VT report", reportCalls === 1)
             axios.get = async () => ({
                 headers: { "cache-control": "no-store" },
-                data: { data: { attributes: { stats: { malicious: 0, suspicious: 0 } } } }
+                data: { data: { attributes: { status: "completed", stats: { malicious: 0, suspicious: 0 } } } }
             })
             await security.checkURLDetailed(noStoreURL, "testg", TEST_USER, null, "dm", "")
             check("a no-store verdict is never inserted into the cache", !state.urlCache.has(new URL(noStoreURL).href))
@@ -321,8 +327,10 @@ async function main() {
         const previousNextAllowedAt = state.vtBucket.nextAllowedAt
         const previousWaiters = state.vtBucket.waiters
         const previousAdminClient = state.adminClient
+        const previousCache = new Map(state.urlCache)
         const incompleteNotices = []
-        const makeReport = status => ({
+        const makeReport = (status, cacheControl = "public, max-age=3600") => ({
+            headers: cacheControl ? { "cache-control": cacheControl } : {},
             data: { data: { attributes: { status, stats: { malicious: 0, suspicious: 0 } } } }
         })
         const resetLimiter = () => {
@@ -330,6 +338,7 @@ async function main() {
             state.vtBucket.waiters = 0
         }
         try {
+            state.urlCache.clear()
             state.adminClient = {
                 getChatById: async () => ({
                     sendMessage: async text => { incompleteNotices.push(text); return {} }
@@ -354,12 +363,36 @@ async function main() {
             getCalls = 0
             axios.get = async () => { getCalls++; return makeReport(getCalls === 2 ? "completed" : "queued") }
             resetLimiter()
+            security.vtInitForTests({ minIntervalMs: 10 })
+            const pollingScheduledFrom = Date.now()
+            state.vtBucket.nextAllowedAt = pollingScheduledFrom
             const completedURL = "https://testg-completed.example.com/x"
             const completed = await security.checkURLDetailed(completedURL, "testg", TEST_USER, null, "dm", "")
             check("a later completed analysis is safe without a second URL submission",
                 completed.allow === true && completed.verdict === "safe" && postCalls === 1 && getCalls === 2)
             check("a completed safe analysis is eligible for the verdict cache",
                 state.urlCache.get(completedURL) && state.urlCache.get(completedURL).safe === true)
+            check("POST and both polling GETs each reserve a scheduled VT slot",
+                postCalls === 1 && getCalls === 2 && state.vtBucket.nextAllowedAt >= pollingScheduledFrom + 30)
+
+            postCalls = 0
+            getCalls = 0
+            axios.get = async () => { getCalls++; return getCalls === 1 ? makeReport("queued") : makeReport("completed", "no-store") }
+            resetLimiter()
+            const completedNoStoreURL = "https://testg-completed-no-store.example.com/x"
+            await security.checkURLDetailed(completedNoStoreURL, "testg", TEST_USER, null, "dm", "")
+            check("a completed no-store response is not cached even when the queued poll was public",
+                postCalls === 1 && getCalls === 2 && !state.urlCache.has(new URL(completedNoStoreURL).href))
+
+            postCalls = 0
+            getCalls = 0
+            axios.get = async () => { getCalls++; return getCalls === 1 ? makeReport("queued", "no-store") : makeReport("completed") }
+            resetLimiter()
+            const completedPublicURL = "https://testg-completed-public.example.com/x"
+            await security.checkURLDetailed(completedPublicURL, "testg", TEST_USER, null, "dm", "")
+            const completedPublicCache = state.urlCache.get(new URL(completedPublicURL).href)
+            check("a completed public response is cached even when the queued poll was no-store",
+                postCalls === 1 && getCalls === 2 && completedPublicCache && completedPublicCache.safe === true)
 
             postCalls = 0
             getCalls = 0
@@ -377,6 +410,8 @@ async function main() {
             state.vtBucket.nextAllowedAt = previousNextAllowedAt
             state.vtBucket.waiters = previousWaiters
             state.adminClient = previousAdminClient
+            state.urlCache.clear()
+            for (const [key, value] of previousCache) state.urlCache.set(key, value)
             security.vtInitForTests({ minIntervalMs: 1 })
                     }
                 }

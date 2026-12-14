@@ -132,10 +132,8 @@ function readJsonBody(req) {
     return new Promise((resolve, reject) => {
         const declared = Number(req.headers["content-length"] || 0)
         if (declared > JSON_BODY_LIMIT) { req.resume(); reject(codedError("body_too_large", 413)); return }
-                if (declared > 0) {
-            const type = String(req.headers["content-type"] || "").toLowerCase()
-            if (!/^application\/json(?:\s*;|\s*$)/.test(type)) { req.resume(); reject(codedError("unsupported_media_type", 415)); return }
-        }
+        const type = String(req.headers["content-type"] || "").toLowerCase()
+        if (!/^application\/json(?:\s*;|\s*$)/.test(type)) { req.resume(); reject(codedError("unsupported_media_type", 415)); return }
         let size = 0
         const chunks = []
         let settled = false

@@ -1344,19 +1344,43 @@ test('F-23 an authoritative clear still wins when an arrival raced the list requ
   await gotoDemoRoute(page, origin, 'messages')
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Clear race seed'), WAIT_OPTIONS)
+  await page.waitForFunction(() => {
+    const button = document.querySelector('.incoming-actions button:nth-child(2)')
+    return button && !button.disabled
+  }, WAIT_OPTIONS)
+  const listRequestsBefore = mockApi.requests.filter((row) => row.path === '/chats').length
+  const historyRequestsBefore = mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length
   const listGate = mockApi.holdNextGet('/chats')
   const historyGate = mockApi.holdNextGet('/chats/chat-dm')
   await page.click('.incoming-actions button:nth-child(2)')
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats').length === listRequestsBefore; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(mockApi.requests.filter((row) => row.path === '/chats').length > listRequestsBefore, true)
   const arrival = { id: 'arrival-before-authoritative-clear', direction: 'them', time: '2026-12-07T12:48:00Z', body: 'Arrival before authoritative clear', media: null, replyTo: null }
   mockApi.broadcast('chat', { id: 'chat-dm', conversationId: 'chat-dm', kind: 'dm', name: 'DM · Unit contact', preview: arrival.body, timestamp: 451, message: arrival })
   await page.waitForFunction(() => document.querySelector('.message-history')?.textContent.includes('Arrival before authoritative clear'), WAIT_OPTIONS)
   mockApi.state.messages['chat-dm'] = []
   Object.assign(mockApi.state.chats.find((row) => row.id === 'chat-dm'), { preview: '', messageCount: 0, timestamp: 451 })
   listGate.release()
+  for (let attempt = 0; attempt < 50 && mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length === historyRequestsBefore; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(mockApi.requests.filter((row) => row.path === '/chats/chat-dm').length > historyRequestsBefore, true)
   const historyResponse = page.waitForResponse((response) => response.url().includes('/chats/chat-dm') && response.status() === 200, WAIT_OPTIONS)
   historyGate.release()
   await historyResponse
-  await page.waitForFunction(() => document.querySelector('.message-detail')?.textContent.includes('No retained messages'), WAIT_OPTIONS)
+  try {
+    await page.waitForFunction(() => document.querySelector('.message-detail')?.textContent.includes('No retained messages'), WAIT_OPTIONS)
+  } catch (error) {
+    const debug = await page.evaluate(() => ({
+      detail: document.querySelector('.message-detail')?.textContent,
+      header: document.querySelector('.message-detail-header')?.textContent,
+      status: document.querySelector('.incoming-status')?.textContent,
+    }))
+    console.log(`F-23 clear-race browser state: ${JSON.stringify(debug)}`)
+    throw error
+  }
   assert.equal(await page.$eval('.message-detail-header p', (node) => node.textContent.includes('0 recorded messages')), true)
 })
 
@@ -1838,10 +1862,16 @@ test('401 clears the authenticated session and Log out returns to the token form
   await gotoDemoRoute(page, origin, 'status')
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.app-shell .status-operations-header', WAIT_OPTIONS)
+  await page.waitForFunction(() => {
+    const button = document.querySelector('.status-operations-header button')
+    return button && !button.disabled
+  }, WAIT_OPTIONS)
   mockApi.failNext('/stats', 401)
+  const unauthorizedResponse = page.waitForResponse((response) => response.url().includes('/stats') && response.status() === 401, WAIT_OPTIONS)
   // Login and logout replace the clicked subtree. Query and click in one DOM
   // turn so Puppeteer never holds an element handle across that replacement.
   await page.evaluate(() => document.querySelector('.status-operations-header button').click())
+  await unauthorizedResponse
   await page.waitForSelector('.login-form', WAIT_OPTIONS)
   await setInputValue(page, '#dashboard-token', 'browser-test-token')
   await page.evaluate(() => document.querySelector('.login-form button[type="submit"]').click())

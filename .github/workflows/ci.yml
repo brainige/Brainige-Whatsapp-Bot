@@ -217,21 +217,21 @@ jobs:
           bun-version: 1.3.14
       - name: Initialize CodeQL
         id: codeql-init
-        uses: github/codeql-action/init@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: javascript-typescript
           build-mode: none
           queries: security-and-quality
       - name: Review dependency changes in pull requests
         if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
       - name: Run dependency security gate
         run: bun run --no-env-file security:audit
       - name: Run CodeQL security and quality analysis
         if: always() && steps.codeql-init.outcome == 'success'
-        uses: github/codeql-action/analyze@37930b1c2abaa49bbe596cd826c3c89aef350131 # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
 
   required-checks:
     name: All required checks pass
